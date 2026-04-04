@@ -1,6 +1,6 @@
 <?xml version="1.0" ?>
 <sdf version="1.7">
-  <world name="default">
+  <world name="robot_world">
 
 <!-- ===================================================== -->
 <!-- Plugins needed for the simulation                     -->
