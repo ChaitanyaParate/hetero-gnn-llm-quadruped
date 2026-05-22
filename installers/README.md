@@ -5,9 +5,10 @@ Choose the folder matching your operating system. Each folder is self-contained 
 ```
 installers/
 ├── 🐧 Linux/       → Ubuntu / Debian Linux with NVIDIA GPU  (recommended)
-├── 🪟 Windows/     → Windows 10/11 via Docker Desktop + WSL2
-└── 🍎 macOS/       → macOS 12+ via Docker Desktop + XQuartz (CPU fallback only)
+└── 🪟 Windows/     → Windows 10/11 via Docker Desktop + WSL2
 ```
+
+> **macOS:** A setup script was drafted but is **untested** (no Apple hardware available). macOS users can attempt a manual Docker Desktop + XQuartz setup, but it is unsupported.
 
 ## Quick Start
 
@@ -29,14 +30,14 @@ gdown 1tI2VpsGHoFGOhWkKnZxwH05tAVnjoXd5 -O hetero_gnn_project.tar
 
 | OS | File to run | How to run |
 |---|---|---|
-| Linux | `Linux/setup_linux.sh` | `chmod +x setup_linux.sh && ./setup_linux.sh` |
-| Windows | `Windows/setup_windows.bat` | Double-click |
-| macOS | `macOS/setup_macOS.app` | Double-click in Finder |
+| 🐧 Linux | `Linux/setup_linux.sh` | `chmod +x setup_linux.sh && ./setup_linux.sh` |
+| 🪟 Windows | `Windows/setup_windows.bat` | Double-click |
+| 🍎 macOS | — | Untested — no Apple hardware available |
 
 ## Hardware Requirements
 
-| Platform | GPU | Expected Performance |
+| Platform | GPU | Status |
 |---|---|---|
-| Linux (Ubuntu) | NVIDIA GPU (required) | ✅ Full CUDA + Gazebo hardware rendering |
-| Windows 10/11 | NVIDIA GPU (required) | ✅ Full CUDA via WSL2 GPU passthrough |
-| macOS | None (not supported) | ⚠️ CPU fallback only — limited performance |
+| Linux (Ubuntu) | NVIDIA GPU (required) | ✅ Tested — full CUDA + Gazebo hardware rendering |
+| Windows 10/11 | NVIDIA GPU (required) | ✅ Tested — full CUDA via WSL2 GPU passthrough |
+| macOS | — | ❌ Untested — no Apple hardware available |

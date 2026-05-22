@@ -414,11 +414,10 @@ The GNN has no such constraint: joint embeddings are computed per-node through s
 │   ├── mlp-training-seed-{0..4}-part-*.ipynb
 │   └── time_taken_to_train_gnn_and_mlp_per_seed.csv
 │
-├── installers/                          # OS-specific setup scripts (gitignored)
+├── installers/                          # OS-specific setup scripts
 │   ├── README.md
 │   ├── Linux/setup_linux.sh
-│   ├── Windows/setup_windows.bat + .ps1
-│   └── macOS/setup_macOS.app/
+│   └── Windows/setup_windows.bat + .ps1
 │
 ├── Dockerfile                           # Container image definition
 ├── docker-compose.yml                   # Dev-mode container orchestration
@@ -433,7 +432,7 @@ The GNN has no such constraint: joint embeddings are computed per-node through s
 #   *.pt / *.pth        — model checkpoints
 #   llama.cpp/          — LLM inference engine
 #   build/ install/ log/ — ROS2 colcon artifacts
-#   installers/         — setup scripts (distributed separately with the .tar)
+#   installers/macOS/   — untested (no Apple hardware available)
 ```
 
 ---
@@ -491,11 +490,11 @@ Once downloaded, place `hetero_gnn_project.tar` into the OS-specific installer f
 |---|---|---|
 | 🐧 **Ubuntu / Linux** | `installers/Linux/` | `chmod +x setup_linux.sh && ./setup_linux.sh` |
 | 🪟 **Windows 10/11** | `installers/Windows/` | Double-click `setup_windows.bat` |
-| 🍎 **macOS** | `installers/macOS/` | Double-click `setup_macOS.app` in Finder |
+| 🍎 **macOS** | — | Untested — no Apple hardware available |
 
 Each installer folder contains a detailed `README.md` covering prerequisites, step-by-step instructions, and a troubleshooting guide.
 
-> **Hardware note:** An NVIDIA GPU is strictly required for full performance (CUDA + Gazebo hardware rendering). macOS is supported for inspection only — PyTorch falls back to CPU.
+> **Hardware note:** An NVIDIA GPU is strictly required for full performance (CUDA + Gazebo hardware rendering).
 
 #### Step 3 — You're in
 
