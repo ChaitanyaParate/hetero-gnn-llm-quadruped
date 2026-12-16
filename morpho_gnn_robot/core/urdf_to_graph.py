@@ -144,6 +144,7 @@ class URDFGraphBuilder:
             self._edge_index = torch.zeros((2, 0), dtype=torch.long)
             self._edge_attr = torch.zeros((0, EDGE_DIM), dtype=torch.float)
         self.num_nodes = self.num_joints + offset
+        self._runtime_buffer = torch.zeros((self.num_nodes, RUNTIME_DIM), dtype=torch.float)
         self._print_summary()
 
     def _print_summary(self):
@@ -163,30 +164,29 @@ class URDFGraphBuilder:
         print(f'  Joint order      : {self.joint_names}')
 
     def get_graph(self, joint_pos: Optional[np.ndarray]=None, joint_vel: Optional[np.ndarray]=None, body_quat: Optional[np.ndarray]=None, body_grav: Optional[np.ndarray]=None, body_lin_vel: Optional[np.ndarray]=None, body_ang_vel: Optional[np.ndarray]=None, command: Optional[np.ndarray]=None) -> Data:
-        pos = joint_pos if joint_pos is not None else np.zeros(self.num_joints)
-        vel = joint_vel if joint_vel is not None else np.zeros(self.num_joints)
-        quat = body_quat if body_quat is not None else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-        grav = body_grav if body_grav is not None else np.array([0.0, 0.0, -1.0], dtype=np.float32)
-        lin_vel = body_lin_vel if body_lin_vel is not None else np.zeros(3, dtype=np.float32)
-        ang_vel = body_ang_vel if body_ang_vel is not None else np.zeros(3, dtype=np.float32)
-        cmd = command if command is not None else np.zeros(2, dtype=np.float32)
-        joint_runtime = np.zeros((self.num_joints, RUNTIME_DIM), dtype=np.float32)
-        joint_runtime[:, 0] = pos
-        joint_runtime[:, 1] = vel
-        joint_runtime[:, 15:17] = cmd  # Broadcast command to all joints
-        runtime_joints = torch.tensor(joint_runtime, dtype=torch.float)
+        offset = 1 if self.add_body_node else 0
+        if joint_pos is not None:
+            self._runtime_buffer[offset:, 0] = torch.from_numpy(joint_pos)
+        if joint_vel is not None:
+            self._runtime_buffer[offset:, 1] = torch.from_numpy(joint_vel)
+        if command is not None:
+            self._runtime_buffer[:, 15:17] = torch.from_numpy(command)
+            
         if self.add_body_node:
-            body_runtime = np.zeros((1, RUNTIME_DIM), dtype=np.float32)
-            body_runtime[0, 2:6] = quat
-            body_runtime[0, 6:9] = grav
-            body_runtime[0, 9:12] = lin_vel
-            body_runtime[0, 12:15] = ang_vel
-            body_runtime[0, 15:17] = cmd
-            runtime = torch.cat([torch.tensor(body_runtime, dtype=torch.float), runtime_joints], dim=0)
-        else:
-            runtime = runtime_joints
-        x = torch.cat([self._static_x, runtime], dim=1)
-        return Data(x=x, edge_index=self._edge_index.clone(), edge_attr=self._edge_attr.clone(), node_types=self._node_types.clone())
+            if body_quat is not None:
+                self._runtime_buffer[0, 2:6] = torch.from_numpy(body_quat)
+            if body_grav is not None:
+                self._runtime_buffer[0, 6:9] = torch.from_numpy(body_grav)
+            if body_lin_vel is not None:
+                self._runtime_buffer[0, 9:12] = torch.from_numpy(body_lin_vel)
+            if body_ang_vel is not None:
+                self._runtime_buffer[0, 12:15] = torch.from_numpy(body_ang_vel)
+
+        # torch.cat allocates a new tensor for x, so it is safe to buffer the Data object.
+        x = torch.cat([self._static_x, self._runtime_buffer], dim=1)
+        
+        # Do not clone static topology! Reusing references saves massive time and memory per step.
+        return Data(x=x, edge_index=self._edge_index, edge_attr=self._edge_attr, node_types=self._node_types)
 
     @property
     def action_dim(self) -> int:

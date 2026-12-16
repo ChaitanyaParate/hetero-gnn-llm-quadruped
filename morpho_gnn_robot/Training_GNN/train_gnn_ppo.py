@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import List
 import numpy as np
+from tqdm import tqdm
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -45,9 +46,9 @@ class Config:
     gnn_learning_rate: float = 0.00068    # match MLP trunk LR
     actor_learning_rate: float = 0.00045  # match MLP actor LR
     critic_learning_rate: float = 0.00045 # match MLP critic LR
-    num_steps: int = 8192                  # user requested (larger batch = lower variance)
-    num_minibatches: int = 4
-    update_epochs: int = 6
+    num_steps: int = 16384                 # Optimized for T4 (15.6GB VRAM) - large rollout for stable gradients
+    num_minibatches: int = 2               # Minibatch size 8192 (fully utilizes T4 CUDA cores without OOM)
+    update_epochs: int = 8                 # More epochs to squeeze information from large rollout
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.15               # match MLP
@@ -121,11 +122,11 @@ class RolloutBuffer:
 
     def store(self, graph, action, logprob, reward, done, value):
         self.graphs.append(graph)
-        self.actions[self.ptr] = action.squeeze(0)
-        self.logprobs[self.ptr] = logprob.squeeze()
+        self.actions[self.ptr] = action.squeeze(0).to(self.device)
+        self.logprobs[self.ptr] = logprob.squeeze().to(self.device)
         self.rewards[self.ptr] = reward
         self.dones[self.ptr] = done
-        self.values[self.ptr] = value.squeeze()
+        self.values[self.ptr] = value.squeeze().to(self.device)
         self.ptr += 1
 
     def compute_advantages(self, next_value: torch.Tensor, next_done: float, gamma: float, gae_lambda: float):
@@ -160,8 +161,12 @@ def train(cfg: Config):
     OBS_NORM_DIM = 30
     obs_norm = RunningNorm(shape=(OBS_NORM_DIM,), clip=10.0)
     agent = GNNActorCritic(node_dim=builder.node_dim, edge_dim=builder.edge_dim, hidden_dim=cfg.hidden_dim, num_joints=builder.action_dim).to(device)
-    gnn_params = list(agent.type_proj.parameters()) + list(agent.conv1.parameters()) + list(agent.norm1.parameters()) + list(agent.conv2.parameters()) + list(agent.norm2.parameters())
-    actor_params = list(agent.actor_head.parameters()) + [agent.log_std]
+    gnn_params   = (list(agent.type_proj.parameters()) + list(agent.conv1.parameters()) +
+                    list(agent.norm1.parameters())     + list(agent.conv2.parameters()) +
+                    list(agent.norm2.parameters()))
+    actor_params = (list(agent.actor_head.parameters()) +
+                    list(agent.omega_head.parameters()) +   # omega head trained as actor
+                    [agent.log_std])
     critic_params = list(agent.critic_head.parameters())
     optimizer = optim.Adam([{'params': gnn_params, 'lr': cfg.gnn_learning_rate}, {'params': actor_params, 'lr': cfg.actor_learning_rate}, {'params': critic_params, 'lr': cfg.critic_learning_rate}], eps=1e-05)
     base_lrs = [pg['lr'] for pg in optimizer.param_groups]
@@ -194,7 +199,8 @@ def train(cfg: Config):
     print(f'\nAgent parameters: {sum((p.numel() for p in agent.parameters())):,}')
     print(f'Rollout steps: {cfg.num_steps} | Minibatch size: {cfg.minibatch_size}')
     print(f'Total updates: {cfg.total_timesteps // cfg.num_steps}\n')
-    buffer = RolloutBuffer(cfg.num_steps, builder.action_dim, device)
+    # Buffer uses agent.action_dim (= num_joints*2+1 = 25 for 12-joint quad)
+    buffer = RolloutBuffer(cfg.num_steps, agent.action_dim, device)
     os.makedirs(cfg.checkpoint_dir, exist_ok=True)
     obs, _ = env.reset(seed=cfg.seed)
     done = False
@@ -211,6 +217,7 @@ def train(cfg: Config):
     ep_cmd_ang_error_sum = 0.0
     start_time = time.time()
     target_timesteps = cfg.total_timesteps
+    pbar = tqdm(total=target_timesteps, initial=global_step, desc="Training")
     while global_step < target_timesteps:
         # Linear LR/ent decay based on ABSOLUTE step position — do NOT use start_global_step
         # (relative formula resets LR to 100% on every resume, causing catastrophic collapse)
@@ -221,7 +228,11 @@ def train(cfg: Config):
         # Linear entropy coefficient decay: start at ent_coef, anneal to ent_coef_end
         current_ent_coef = cfg.ent_coef_end + frac * (cfg.ent_coef - cfg.ent_coef_end)
         buffer.reset()
-        # Stay on GPU throughout rollout (no CPU/GPU switching)
+        
+        # Rollout on CPU to avoid massive PCIe transfer overhead on batch=1
+        agent.to('cpu')
+        
+        # Stay on CPU throughout rollout (no CPU/GPU switching)
         for step in range(cfg.num_steps):
             global_step += 1
             ep_length += 1
@@ -235,7 +246,7 @@ def train(cfg: Config):
             body_grav = obs[34:37].astype(np.float32)
             cmd = obs[37:39].astype(np.float32)
             graph = builder.get_graph(joint_pos, joint_vel, body_quat=body_quat, body_grav=body_grav, body_lin_vel=body_lin_vel, body_ang_vel=body_ang_vel, command=cmd)
-            graph = graph.to(device)  # builder always returns CPU tensors
+            # graph stays on CPU
             with torch.no_grad():
                 action, logprob, _, value = agent.get_action_and_value(graph)
             action_np = action.squeeze(0).cpu().numpy()
@@ -250,7 +261,7 @@ def train(cfg: Config):
                 with torch.no_grad():
                     obs_n_final = obs_norm.normalize(obs[:OBS_NORM_DIM])
                     final_graph = builder.get_graph(obs_n_final[:12], obs_n_final[12:24], body_quat=obs[30:34].astype(np.float32), body_grav=obs[34:37].astype(np.float32), body_lin_vel=obs_n_final[24:27], body_ang_vel=obs_n_final[27:30], command=obs[37:39].astype(np.float32))
-                    final_value = agent.get_value(final_graph.to(device)).item()
+                    final_value = agent.get_value(final_graph).item()
                 buffer_reward += cfg.gamma * final_value
             buffer.store(graph, action, logprob, buffer_reward, float(done), value)
             if done:
@@ -288,7 +299,11 @@ def train(cfg: Config):
             body_grav = obs[34:37].astype(np.float32)
             cmd_next = obs[37:39].astype(np.float32)
             next_graph = builder.get_graph(joint_pos, joint_vel, body_quat=body_quat, body_grav=body_grav, body_lin_vel=body_lin_vel, body_ang_vel=body_ang_vel, command=cmd_next)
-            next_value = agent.get_value(next_graph.to(device))
+            next_value = agent.get_value(next_graph).to(device)
+            
+        # Move back to GPU for training
+        agent.to(device)
+            
         advantages, returns = buffer.compute_advantages(next_value, float(done), cfg.gamma, cfg.gae_lambda)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-08)
         update += 1
@@ -359,7 +374,9 @@ def train(cfg: Config):
         if hasattr(env, '_act_mag_sum'):
             env._act_mag_sum = 0.0
             env._act_mag_n = 0
-        print(f'step={global_step:>8d} | ep_rew={mean_ep_rew:>8.2f} | ep_len={mean_ep_len:>6.0f} | cmd_lin_err={mean_ep_lin_err:>6.3f} | cmd_ang_err={mean_ep_ang_err:>6.3f} | act={mean_act_mag:.3f} | pg={np.mean(pg_losses):>7.4f} | vf={np.mean(vf_losses):>7.4f} | ent={np.mean(ent_losses):>6.4f} | clip={np.mean(clip_fracs):.3f} | kl={np.mean(approx_kls):.5f} | ev={explained_var:>6.3f} | lr_g={optimizer.param_groups[0]['lr']:.2e} | sps={sps}')
+        info_str = f'step={global_step:>8d} | ep_rew={mean_ep_rew:>8.2f} | ep_len={mean_ep_len:>6.0f} | cmd_lin_err={mean_ep_lin_err:>6.3f} | cmd_ang_err={mean_ep_ang_err:>6.3f} | act={mean_act_mag:.3f} | pg={np.mean(pg_losses):>7.4f} | vf={np.mean(vf_losses):>7.4f} | ent={np.mean(ent_losses):>6.4f} | clip={np.mean(clip_fracs):.3f} | kl={np.mean(approx_kls):.5f} | ev={explained_var:>6.3f} | lr_g={optimizer.param_groups[0]["lr"]:.2e} | sps={sps}'
+        pbar.write(info_str)
+        pbar.update(cfg.num_steps)
         if cfg.track:
             import wandb
             wandb.log({'charts/ep_reward_mean': mean_ep_rew, 'charts/ep_length_mean': mean_ep_len, 'charts/ep_cmd_lin_error_mean': mean_ep_lin_err, 'charts/ep_cmd_ang_error_mean': mean_ep_ang_err, 'losses/policy_loss': np.mean(pg_losses), 'losses/value_loss': np.mean(vf_losses), 'losses/entropy': np.mean(ent_losses), 'charts/clip_frac': np.mean(clip_fracs), 'losses/approx_kl': np.mean(approx_kls), 'losses/explained_variance': explained_var, 'charts/sps': sps, 'charts/learning_rate_gnn': optimizer.param_groups[0]['lr']}, step=global_step)
@@ -376,6 +393,7 @@ def train(cfg: Config):
         'obs_norm_count': obs_norm.count,
     }, final_path)
     print(f'\nTraining complete. Final checkpoint: {final_path}')
+    pbar.close()
     env.close()
     if cfg.track:
         import wandb

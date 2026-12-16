@@ -8,6 +8,7 @@ try:
 except ImportError:
     raise ImportError('pip install pybullet')
 import contextlib, os
+from cpg_layer import CPGLayer, CPG_JOINT_AMP, decode_cpg_action
 
 CONTROLLABLE = {'revolute', 'continuous', 'prismatic'}
 KP = 150.0
@@ -18,6 +19,25 @@ PLANE_ROLLING_FRICTION = 0.001
 LINK_LATERAL_FRICTION = 1.3
 LINK_SPINNING_FRICTION = 0.03
 LINK_ROLLING_FRICTION = 0.001
+
+# ── IMU Closed-Loop Stabilisation (ported from ROSpug pug_env.py) ─────────────
+# Background P-controller applied every step on top of CPG joint targets.
+# Prevents the robot from instantly tipping while the policy explores.
+# Gains tuned for ANYmal: lighter than ROSpug (K_PITCH=1.5) due to higher CoG.
+IMU_K_PITCH = 0.30   # calf-offset gain: front calves extend, rear calves retract when nose-down
+IMU_K_ROLL  = 0.20   # hip DC-bias gain: widens base of support on falling side
+# ANYmal joint layout for stabiliser (alphabetical = env ordering):
+#   Calf joints (KFE): indices 2,5,8,11 → LF_KFE, LH_KFE, RF_KFE, RH_KFE
+#   Hip joints  (HAA): indices 0,3,6,9  → LF_HAA, LH_HAA, RF_HAA, RH_HAA
+IMU_FRONT_CALF_NAMES = {'LF_KFE', 'RF_KFE'}
+IMU_REAR_CALF_NAMES  = {'LH_KFE', 'RH_KFE'}
+IMU_LEFT_HIP_NAMES   = {'LF_HAA', 'LH_HAA'}
+IMU_RIGHT_HIP_NAMES  = {'RF_HAA', 'RH_HAA'}
+
+# ── Domain Randomisation ranges (ported from ROSpug pug_env.py) ───────────────
+DR_FRICTION_RANGE = (0.5, 1.8)   # ground lateral friction (flat terrain)
+DR_MASS_SCALE     = 0.15         # ±15% link mass perturbation
+DR_KP_SCALE       = 0.10         # ±10% PD position gain perturbation
 NOMINAL_POSE_PER_JOINT = {
     # ANYmal / Hexapod (LF/RF/LH/RH/LM/RM legs)
     'LF_HAA': 0.0,  'LF_HFE':  0.6, 'LF_KFE': -1.2,
@@ -68,16 +88,20 @@ class RobotEnvBullet(gym.Env):
         self.height_noise_scale = height_noise_scale
         self.action_smooth_alpha = action_smooth_alpha
         self._parse_urdf()
-        self.action_dim = len(self.joint_names)
-        self.obs_dim = self.action_dim * 2 + 15
+        self.num_joints = len(self.joint_names)
+        # GNN outputs 2 CPG params per joint (A_raw, b_raw) + 1 global omega_raw
+        self.action_dim = self.num_joints * 2 + 1
+        self.obs_dim = self.num_joints * 2 + 15
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32)
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(self.action_dim,), dtype=np.float32)
+        # Unbounded: GNN outputs raw reals; env applies sigmoid/tanh transformations
+        self.action_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.action_dim,), dtype=np.float32)
         self.command = np.array([0.0, 0.0], dtype=np.float32)
         self.obs_noise_scale = 0.01
         self.vel_noise_scale = 0.02
         self.action_lag_prob = 0.0
         self.action_history = []
         self._smoothed_action = np.zeros(self.action_dim)  # for EMA smoothing
+        self.cpg = None   # instantiated in reset()
         if render_mode == 'human':
             self._physics_client = p.connect(p.GUI)
         else:
@@ -143,10 +167,38 @@ class RobotEnvBullet(gym.Env):
             p.changeDynamics(self._robot_id, i, linearDamping=0.04, angularDamping=0.04, lateralFriction=LINK_LATERAL_FRICTION, spinningFriction=LINK_SPINNING_FRICTION, rollingFriction=LINK_ROLLING_FRICTION)
         p.changeDynamics(self._robot_id, -1, linearDamping=0.04, angularDamping=0.04, lateralFriction=LINK_LATERAL_FRICTION, spinningFriction=LINK_SPINNING_FRICTION, rollingFriction=LINK_ROLLING_FRICTION)
 
+    def _apply_domain_rand(self):
+        """Per-episode physics randomisation (ported from ROSpug pug_env.py).
+
+        Randomises ground friction, link masses, and actuator Kp gains to prevent
+        the policy from overfitting to a single physics trajectory and forces
+        robust balance strategies to emerge.
+        """
+        # Ground friction: span dry carpet (0.5) to rubber/concrete (1.8)
+        ground_friction = np.random.uniform(*DR_FRICTION_RANGE)
+        p.changeDynamics(self._plane_id, -1,
+                         lateralFriction=ground_friction,
+                         spinningFriction=PLANE_SPINNING_FRICTION,
+                         rollingFriction=PLANE_ROLLING_FRICTION)
+
+        # Link mass ±15% — perturbs CoM and inertia without destabilising physics
+        num_links = p.getNumJoints(self._robot_id)
+        for link_idx in range(-1, num_links):
+            info = p.getDynamicsInfo(self._robot_id, link_idx)
+            orig_mass = info[0]
+            if orig_mass > 1e-4:  # skip massless dummy links
+                scale = 1.0 + np.random.uniform(-DR_MASS_SCALE, DR_MASS_SCALE)
+                p.changeDynamics(self._robot_id, link_idx, mass=orig_mass * scale)
+
+        # Actuator Kp ±10% — simulates servo gain calibration errors
+        self._kp_scale = np.random.uniform(1.0 - DR_KP_SCALE, 1.0 + DR_KP_SCALE)
+
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
         p.resetSimulation()
         self._robot_id = None
+        self._plane_id = None
+        self._kp_scale = 1.0   # reset gain scale; overwritten by domain rand
         p.setGravity(0, 0, -9.81)
         p.setTimeStep(1.0 / 400.0)
         p.setPhysicsEngineParameter(numSolverIterations=50, numSubSteps=1)
@@ -184,6 +236,7 @@ class RobotEnvBullet(gym.Env):
                 plane_id = p.loadURDF('plane.urdf')
             p.changeDynamics(plane_id, -1, lateralFriction=PLANE_LATERAL_FRICTION,
                              spinningFriction=PLANE_SPINNING_FRICTION, rollingFriction=PLANE_ROLLING_FRICTION)
+        self._plane_id = plane_id
         self._load_robot()
         for name, idx in self._joint_idx.items():
             target = NOMINAL_POSE_PER_JOINT.get(name, 0.0)
@@ -199,35 +252,59 @@ class RobotEnvBullet(gym.Env):
         self._smoothed_action = np.zeros(self.action_dim)  # EMA buffer
         self._prev_pos = np.array(p.getBasePositionAndOrientation(self._robot_id)[0])
         self.action_history = [np.zeros(self.action_dim, dtype=np.float32)] * 2
-        
+
+        # Apply domain randomisation AFTER robot is loaded
+        self._apply_domain_rand()
+
         # Lock to forward-walk mode to break out of crouch local optimum
         self.mode = 1
         # Always command forward walking with randomized speed
         self.command = np.array([np.random.uniform(0.5, 1.0), 0.0], dtype=np.float32)
-            
+
+        # Reset CPG state: seed oscillators on the limit cycle
+        if self.cpg is None:
+            self.cpg = CPGLayer()
+        else:
+            self.cpg.reset()
+
         obs = self._get_obs()
         return (obs, {})
 
     def step(self, action: np.ndarray):
-        action = np.clip(action, -1.0, 1.0)
-        # Action smoothing: use instance alpha (0=off for training, >0 for inference on novel morphologies)
-        alpha = self.action_smooth_alpha if self.action_smooth_alpha > 0.0 else 0.8
-        applied_action = alpha * action + (1.0 - alpha) * self.prev_smooth_action
-        self.prev_smooth_action = applied_action.copy()
-        self.action_history.append(applied_action.copy())
-        if len(self.action_history) > 3:
-            self.action_history.pop(0)
-        if np.random.rand() < self.action_lag_prob:
-            effective_action = self.action_history[-2]
-        else:
-            effective_action = action
-        target_pos = self._nominal_pos + effective_action * self._action_scale
-        smooth_penalty = np.sum((action - self.prev_action) ** 2)
-        self.prev_action = action.copy()
+        # Decode GNN raw output into CPG parameters
+        A, b, omega = decode_cpg_action(action, self.num_joints)
+
+        # Step the Hopf CPG network (dt = 2 physics sub-steps × 1/400 Hz = 1/200 s)
+        theta = self.cpg.step(A=A, b=b, omega=omega, dt=1.0 / 200.0)
+
+        # Physical joint target: nominal + CPG theta × per-joint amplitude scaling
+        target_pos = self._nominal_pos + theta * CPG_JOINT_AMP[:self.num_joints]
+
+        # ── IMU Closed-Loop Stabilisation (ported from ROSpug pug_env.py) ────
+        # Read current base orientation for P-controller correction
+        _base_pos_imu, _base_orn_imu = p.getBasePositionAndOrientation(self._robot_id)
+        _roll_imu, _pitch_imu, _ = p.getEulerFromQuaternion(_base_orn_imu)
+        for j_name, j_local_idx in zip(self.joint_names, range(self.num_joints)):
+            if j_name in IMU_FRONT_CALF_NAMES:
+                target_pos[j_local_idx] += IMU_K_PITCH * _pitch_imu   # front calves extend when nose-down
+            elif j_name in IMU_REAR_CALF_NAMES:
+                target_pos[j_local_idx] -= IMU_K_PITCH * _pitch_imu   # rear calves retract when nose-down
+            elif j_name in IMU_LEFT_HIP_NAMES:
+                target_pos[j_local_idx] += IMU_K_ROLL * _roll_imu     # widen left base on roll
+            elif j_name in IMU_RIGHT_HIP_NAMES:
+                target_pos[j_local_idx] -= IMU_K_ROLL * _roll_imu     # widen right base on roll
+
+        # Track action smoothness (delta from previous action)
+        smooth_penalty = np.sum((action - self.action_history[-1]) ** 2) if self.action_history else 0.0
+        self.action_history.append(action.copy())
+        self.action_history.pop(0)
+
         states = p.getJointStates(self._robot_id, self._pybullet_indices.tolist())
         curr_pos = np.array([s[0] for s in states])
         curr_vel = np.array([s[1] for s in states])
-        torques = KP * (target_pos - curr_pos) - KD * curr_vel
+        # Apply per-episode Kp scale from domain randomisation
+        kp_eff = KP * self._kp_scale
+        torques = kp_eff * (target_pos - curr_pos) - KD * curr_vel
         torques = np.clip(torques, -self.effort_limits, self.effort_limits)
         for idx, torque in zip(self._pybullet_indices, torques):
             p.setJointMotorControl2(self._robot_id, int(idx), p.TORQUE_CONTROL, force=float(torque))
@@ -285,14 +362,14 @@ class RobotEnvBullet(gym.Env):
         neutral_quat = neutral_r.as_quat().astype(np.float32)
         obs = np.concatenate([joint_pos, joint_vel, lin_vel_body, ang_vel_body, neutral_quat, gravity_body, self.command])
         noise = np.zeros_like(obs)
-        n_j = self.action_dim
+        n_j = self.num_joints   # obs layout uses num_joints, NOT action_dim
         noise[:n_j] = np.random.normal(0, self.obs_noise_scale, n_j)
         noise[n_j:n_j * 2] = np.random.normal(0, self.vel_noise_scale, n_j)
         noise[n_j * 2:n_j * 2 + 6] = np.random.normal(0, 0.01, 6)
         return (obs + noise).astype(np.float32)
 
     def _compute_reward(self, obs, torques, smooth_penalty, base_height, contact_penalty=0.0):
-        n = self.action_dim  # number of controllable joints (varies per morphology)
+        n = self.num_joints  # obs layout: joint_pos(n) + joint_vel(n) + 15 base state fields
         # obs layout: [joint_pos(n), joint_vel(n), lin_vel(3), ang_vel(3), quat(4), grav(3), cmd(2)]
         lin_vel = obs[n*2 : n*2+3]
         base_pos, base_orn = p.getBasePositionAndOrientation(self._robot_id)
@@ -300,31 +377,61 @@ class RobotEnvBullet(gym.Env):
         forward_vel = float(lin_vel[self.forward_axis])
         lateral_vel = float(lin_vel[1 - self.forward_axis])
         yaw_rate = float(obs[n*2+3+2])  # ang_vel[2] = yaw rate
-        
+
         cmd_vx, cmd_wy = self.command
-        
+
         r_alive = 0.1
-        
-        # Command tracking rewards
+
+        # ── Command tracking rewards ───────────────────────────────────────────
         lin_vel_error = (forward_vel - cmd_vx)**2
         ang_vel_error = (yaw_rate - cmd_wy)**2
         r_tracking_lin = np.exp(-2.0 * lin_vel_error)
         r_tracking_ang = np.exp(-2.0 * ang_vel_error)
-        # Boosted linear weight (4.0 vs old 1.5) to break crouching local optimum
         r_vel = 4.0 * r_tracking_lin + 1.5 * r_tracking_ang
-        
+
         # Standing-still penalty: punish near-zero velocity when commanded to walk
         if cmd_vx > 0.1 and abs(forward_vel) < 0.15:
             r_vel -= 0.5
-        
+
         if base_height < self.height_threshold:
             r_vel = 0.0
-            r_alive = -self.FALL_PENALTY
-            
-        r_stability = -1.0 * (roll ** 2 + pitch ** 2) - 0.5 * abs(lateral_vel)
+            r_alive = 0.0  # Fall penalty is handled after clipping
+
+        # ── Orientation: Upright exponential bonus + linear roll/pitch penalty ─
+        # (ported from ROSpug pug_env.py — exponential gives dense gradient even
+        #  at small tilts, unlike quadratic which only activates near-zero)
+        r_upright = 2.0 * float(np.exp(-(roll**2 + pitch**2) / 0.05))
+        r_roll     = -1.5 * abs(roll)    # linear — penalises every degree of tilt
+        r_pitch    = -1.5 * abs(pitch)   # linear
+        r_lat_vel  = -0.5 * abs(lateral_vel)
+        r_stability = r_upright + r_roll + r_pitch + r_lat_vel
+
+        # ── Effort & smoothness ───────────────────────────────────────────────
         torque_pen = -5e-06 * float(np.sum(torques ** 2))
-        r = r_alive + r_vel + r_stability + torque_pen + contact_penalty
-        return float(np.clip(r, -5.0, 5.0))
+        r_smooth   = -0.05 * smooth_penalty
+
+        # ── Foot slip penalty (ported from ROSpug pug_env.py) ─────────────────
+        # Penalises horizontal velocity of feet while they are in contact with the
+        # ground. Teaches a proper stance phase (planted) vs. swing phase (moving).
+        r_slip = 0.0
+        for foot_idx in self.foot_indices:
+            foot_contacts = p.getContactPoints(bodyA=self._robot_id, linkIndexA=foot_idx)
+            foot_contacts = [c for c in foot_contacts if c[2] != self._robot_id]
+            if foot_contacts:
+                link_state = p.getLinkState(self._robot_id, foot_idx, computeLinkVelocity=1)
+                foot_vel = np.array(link_state[6])   # world-frame linear velocity
+                r_slip += float(np.sum(foot_vel[:2] ** 2))   # horizontal slip only
+        r_slip_pen = -0.03 * r_slip
+
+        # ── Sum non-terminal rewards ──────────────────────────────────────────
+        r = r_alive + r_vel + r_stability + torque_pen + contact_penalty + r_smooth + r_slip_pen
+        r_clipped = float(np.clip(r, -5.0, 5.0))
+
+        # Apply terminal fall penalty AFTER clipping for ANY premature termination
+        if base_height < self.height_threshold or contact_penalty < 0.0 or abs(roll) > 0.8 or abs(pitch) > 0.8:
+            r_clipped -= self.FALL_PENALTY
+
+        return r_clipped
 
     def close(self):
         if p.isConnected(self._physics_client):
