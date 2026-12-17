@@ -94,8 +94,8 @@ class AsymmetricMLPActorCritic(nn.Module):
     action_dim: int = 12
     actor_hidden: Tuple[int, ...] = (256, 128)
     critic_hidden: Tuple[int, ...] = (256, 256, 128)
-    init_log_std: float = 0.0
-    min_log_std: float = -2.0
+    init_log_std: float = -0.4
+    min_log_std: float = -1.6
     max_log_std: float = 0.5
 
     def setup(self) -> None:
@@ -140,13 +140,19 @@ class _NodeEncoder(nn.Module):
 
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
-        x = nn.Dense(self.d_model, kernel_init=nn.initializers.orthogonal(np.sqrt(2.0)))(x)
-        x = nn.LayerNorm()(x)
+        w_init = nn.initializers.orthogonal(np.sqrt(2.0))
+        x = nn.Dense(self.d_model, kernel_init=w_init)(x)
+        x = nn.elu(x)
+        x = nn.Dense(self.d_model, kernel_init=w_init)(x)
         return nn.elu(x)
 
 
-class _EdgeGATv2Layer(nn.Module):
-    """ONNX-clean dense-masked Edge-Conditioned GATv2 message-passing layer."""
+class _EdgeGraphAttentionLayer(nn.Module):
+    """Pre-LN Edge-Biased Multi-Head Graph Attention (Body Transformer / Graphormer style).
+
+    Uses pure 4-D batched MatMul/einsum + static 2-D edge bias so RTX 5060 throughput
+    stays high and ONNX export uses standard MatMul/Add/Where/Softmax ops only.
+    """
 
     d_model: int = 64
     num_heads: int = 4
@@ -154,9 +160,9 @@ class _EdgeGATv2Layer(nn.Module):
     @nn.compact
     def __call__(
         self,
-        h: jax.Array,        # (..., N, d_model)
-        adj_mask: jax.Array, # (N, N) bool, adj_mask[src, dst]
-        edge_attr: jax.Array # (N, N, 6), edge_attr[src, dst]
+        h: jax.Array,         # (..., N, d_model)
+        adj_mask: jax.Array,  # (N, N) bool, adj_mask[src, dst]
+        edge_attr: jax.Array, # (N, N, 6), edge_attr[src, dst]
     ) -> jax.Array:
         if self.d_model % self.num_heads != 0:
             raise ValueError(
@@ -165,46 +171,49 @@ class _EdgeGATv2Layer(nn.Module):
         head_dim = self.d_model // self.num_heads
         lead_shape = h.shape[:-2]
         n_nodes = h.shape[-2]
-
         w_init = nn.initializers.orthogonal(np.sqrt(2.0))
-        h_src = nn.Dense(self.d_model, kernel_init=w_init, name="q_src")(h).reshape(
+
+        # 1. Pre-LN Edge-Biased Attention
+        x = nn.LayerNorm(name="attn_norm")(h)
+        q = nn.Dense(self.d_model, kernel_init=w_init, name="q_proj")(x).reshape(
             *lead_shape, n_nodes, self.num_heads, head_dim
         )
-        h_dst = nn.Dense(self.d_model, kernel_init=w_init, name="k_dst")(h).reshape(
+        k = nn.Dense(self.d_model, kernel_init=w_init, name="k_proj")(x).reshape(
             *lead_shape, n_nodes, self.num_heads, head_dim
         )
-        h_val = nn.Dense(self.d_model, kernel_init=w_init, name="v_src")(h).reshape(
+        v = nn.Dense(self.d_model, kernel_init=w_init, name="v_proj")(x).reshape(
             *lead_shape, n_nodes, self.num_heads, head_dim
         )
-        e_emb = nn.Dense(self.d_model, kernel_init=w_init, name="edge_proj")(
-            edge_attr
-        ).reshape(n_nodes, n_nodes, self.num_heads, head_dim)
+        q = jnp.swapaxes(q, -3, -2)  # (..., H, N_dst, D_h)
+        k = jnp.swapaxes(k, -3, -2)  # (..., H, N_src, D_h)
+        v = jnp.swapaxes(v, -3, -2)  # (..., H, N_src, D_h)
 
-        # Broadcast pairwise (src, dst) attention: (..., N_src, N_dst, H, D_h)
-        pair = nn.leaky_relu(
-            h_src[..., :, None, :, :] + h_dst[..., None, :, :, :] + e_emb,
-            negative_slope=0.2,
-        )
-        attn_vec = self.param(
-            "attn_vec",
-            nn.initializers.glorot_uniform(),
-            (self.num_heads, head_dim),
-        )
-        logits = jnp.sum(pair * attn_vec, axis=-1)  # (..., N_src, N_dst, H)
-        logits = jnp.where(adj_mask[..., None], logits, -1.0e9)
-        alpha = nn.softmax(logits, axis=-3)  # Softmax over source nodes
+        # Static edge bias computed once over (N_src, N_dst, 6) -> (H, N_dst, N_src)
+        edge_bias = nn.Dense(
+            self.num_heads,
+            kernel_init=nn.initializers.orthogonal(0.5),
+            name="edge_bias",
+        )(edge_attr)
+        edge_bias = jnp.transpose(edge_bias, (2, 1, 0))
 
-        msg_val = h_val[..., :, None, :, :] + e_emb
-        agg = jnp.sum(alpha[..., None] * msg_val, axis=-4)  # (..., N_dst, H, D_h)
-        agg = agg.reshape(*lead_shape, n_nodes, self.d_model)
-
-        h = nn.LayerNorm(name="attn_norm")(
-            h + nn.Dense(self.d_model, kernel_init=w_init, name="out_proj")(agg)
+        scores = (
+            jnp.einsum("...hid,...hjd->...hij", q, k)
+            / jnp.sqrt(jnp.float32(head_dim))
+            + edge_bias
         )
-        ffn = nn.Dense(self.d_model, kernel_init=w_init, name="ffn1")(h)
-        ffn = nn.elu(ffn)
-        ffn = nn.Dense(self.d_model, kernel_init=w_init, name="ffn2")(ffn)
-        return nn.LayerNorm(name="ffn_norm")(h + ffn)
+        scores = jnp.where(adj_mask.T, scores, -1.0e9)
+        alpha = nn.softmax(scores, axis=-1)  # Softmax over source nodes
+
+        agg = jnp.einsum("...hij,...hjd->...hid", alpha, v)
+        agg = jnp.swapaxes(agg, -3, -2).reshape(*lead_shape, n_nodes, self.d_model)
+        h = h + nn.Dense(self.d_model, kernel_init=w_init, name="out_proj")(agg)
+
+        # 2. Pre-LN Feed-Forward Block
+        y = nn.LayerNorm(name="ffn_norm")(h)
+        y = nn.Dense(self.d_model, kernel_init=w_init, name="ffn1")(y)
+        y = nn.elu(y)
+        y = nn.Dense(self.d_model, kernel_init=w_init, name="ffn2")(y)
+        return h + y
 
 
 class _JointActionHead(nn.Module):
@@ -221,8 +230,8 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
 
     - Base node encoder handles base IMU history + velocity command.
     - Joint node encoder combines per-joint kinematic history + 12-D metric URDF
-      features (anchor, axis, q_nom, role, mass, torque limit).
-    - Edge-conditioned GATv2 layers pass messages over (self + hub + tree) edges.
+      features + global IMU/command context (so every joint sees command immediately).
+    - Pre-LN Edge-Biased Graph Attention layers pass messages over (self + hub + tree).
     - Role-based log_std shares exploration std across HAA (0), HFE (1), KFE (2).
     """
 
@@ -230,21 +239,22 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
     history_len: int = 3
     d_model: int = 64
     num_heads: int = 4
-    num_layers: int = 3
+    num_layers: int = 2
     critic_hidden: Tuple[int, ...] = (256, 256, 128)
-    init_log_std: float = 0.0
-    min_log_std: float = -2.0
+    init_log_std: float = -0.4
+    min_log_std: float = -1.6
     max_log_std: float = 0.5
 
     def setup(self) -> None:
         self.base_encoder = _NodeEncoder(d_model=self.d_model, name="base_encoder")
         self.joint_encoder = _NodeEncoder(d_model=self.d_model, name="joint_encoder")
         self.gnn_layers = [
-            _EdgeGATv2Layer(
+            _EdgeGraphAttentionLayer(
                 d_model=self.d_model, num_heads=self.num_heads, name=f"gat_{i}"
             )
             for i in range(self.num_layers)
         ]
+        self.final_norm = nn.LayerNorm(name="final_norm")
         self.action_head = _JointActionHead(name="action_head")
         self.critic_net = _MLPBackbone(
             hidden_dims=self.critic_hidden,
@@ -279,13 +289,20 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
         base_hist = frames[..., :, :6].reshape(*lead_shape, hist * 6)
         base_in = jnp.concatenate([base_hist, cmd], axis=-1)
 
+        # Broadcast current IMU (g_b, ang_vel_b) + command to every joint node at Layer 0
+        curr_imu = frames[..., 0, :6]
+        global_ctx = jnp.concatenate([curr_imu, cmd], axis=-1)  # (..., 9)
+        global_ctx_b = jnp.broadcast_to(
+            global_ctx[..., None, :], (*lead_shape, num_joints, 9)
+        )
+
         # (..., hist, 3, J) -> (..., J, hist, 3) -> (..., J, hist * 3)
         j_dyn = frames[..., :, 6:].reshape(*lead_shape, hist, 3, num_joints)
         j_dyn = jnp.moveaxis(j_dyn, -1, -3).reshape(*lead_shape, num_joints, hist * 3)
         j_static_b = jnp.broadcast_to(
             joint_static, (*lead_shape, num_joints, joint_static.shape[-1])
         )
-        joint_in = jnp.concatenate([j_dyn, j_static_b], axis=-1)
+        joint_in = jnp.concatenate([j_dyn, j_static_b, global_ctx_b], axis=-1)
 
         h_base = self.base_encoder(base_in)[..., None, :]  # (..., 1, d_model)
         h_joints = self.joint_encoder(joint_in)  # (..., J, d_model)
@@ -294,6 +311,7 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
         for layer in self.gnn_layers:
             h = layer(h, adj_mask, edge_attr)
 
+        h = self.final_norm(h)
         mean = self.action_head(h[..., 1:, :])  # (..., J)
         log_std = self._clamped_role_log_std()[joint_roles]  # (J,)
         return mean, log_std

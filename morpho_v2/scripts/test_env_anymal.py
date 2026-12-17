@@ -165,6 +165,51 @@ def run_viewer_sanity(env: AnymalEnv) -> None:
                 time.sleep(rem)
 
 
+def check_dr_and_pushes(batch_size: int = 32, steps: int = 20) -> None:
+    print(f"=== 4. Day 4 Domain Randomization & Pushes ({batch_size} envs x {steps} steps) ===")
+    dr_cfg = EnvConfig(
+        enable_dr=True,
+        enable_pushes=True,
+        obs_noise_scale=1.0,
+        push_interval_steps=10,
+    )
+    dr_env = AnymalEnv(dr_cfg)
+    v_reset = jax.jit(jax.vmap(dr_env.reset))
+    v_step = jax.jit(jax.vmap(dr_env.step))
+
+    states = v_reset(jax.random.split(jax.random.PRNGKey(7), batch_size))
+    frictions = np.asarray(states.dr_friction)
+    masses = np.asarray(states.dr_mass_scale)
+    kps = np.asarray(states.dr_kp_scale)
+
+    assert np.std(frictions) > 1e-3, "Expected randomized friction across envs!"
+    assert np.std(masses) > 1e-3, "Expected randomized mass across envs!"
+    assert np.std(kps) > 1e-3, "Expected randomized actuator kp across envs!"
+    assert (frictions >= dr_cfg.dr_friction_range[0]).all() and (
+        frictions <= dr_cfg.dr_friction_range[1]
+    ).all()
+    assert (masses >= dr_cfg.dr_mass_scale_range[0]).all() and (
+        masses <= dr_cfg.dr_mass_scale_range[1]
+    ).all()
+    assert (kps >= dr_cfg.dr_kp_scale_range[0]).all() and (
+        kps <= dr_cfg.dr_kp_scale_range[1]
+    ).all()
+
+    zero_acts = jnp.zeros((batch_size, dr_env.action_dim), dtype=jnp.float32)
+    for _ in range(steps):
+        states = v_step(states, zero_acts)
+
+    assert not bool(jnp.any(jnp.isnan(states.actor_obs))), "NaN in DR actor_obs!"
+    assert not bool(jnp.any(jnp.isnan(states.critic_obs))), "NaN in DR critic_obs!"
+    assert not bool(jnp.any(jnp.isnan(states.reward))), "NaN in DR rewards!"
+    print(
+        f"DR ranges OK: friction=[{frictions.min():.2f}, {frictions.max():.2f}], "
+        f"mass_scale=[{masses.min():.2f}, {masses.max():.2f}], "
+        f"kp_scale=[{kps.min():.2f}, {kps.max():.2f}]"
+    )
+    print("PASS: Day 4 DR & push rollouts clean with zero NaNs.\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--viewer", action="store_true", help="Launch CPU MuJoCo viewer check")
@@ -174,6 +219,7 @@ def main() -> None:
     check_contract_and_math(env)
     check_zero_action_standing(env)
     check_parallel_throughput(env)
+    check_dr_and_pushes()
     if args.viewer:
         run_viewer_sanity(env)
 

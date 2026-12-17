@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import pickle
 import time
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +21,7 @@ from .networks import (
     gaussian_entropy,
     gaussian_log_prob,
 )
+from .tb_logger import TBLogger
 
 
 @struct.dataclass
@@ -36,7 +37,7 @@ class PPOConfig:
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     vf_coef: float = 0.5
-    ent_coef: float = 0.002
+    ent_coef: float = 0.0015
     lr_init: float = 8.0e-4
     lr_end: float = 1.0e-4
     max_grad_norm: float = 1.0
@@ -44,6 +45,8 @@ class PPOConfig:
     log_interval: int = 20
     save_interval: int = 100
     checkpoint_dir: str = "morpho_v2/checkpoints/flat_mlp"
+    tb_log_dir: Optional[str] = None
+    resume_from: Optional[str] = None
 
 
 @struct.dataclass
@@ -145,10 +148,33 @@ def train_ppo(
     dummy_a = jnp.zeros((1, env.actor_obs_dim), dtype=jnp.float32)
     dummy_c = jnp.zeros((1, env.critic_obs_dim), dtype=jnp.float32)
     params = model.init(k_init, dummy_a, dummy_c)
+    actor_rms = RunningMeanStd.create(env.actor_obs_dim)
+    critic_rms = RunningMeanStd.create(env.critic_obs_dim)
+
+    if cfg.resume_from:
+        ckpt = load_checkpoint(cfg.resume_from)
+        params = jax.tree_util.tree_map(jnp.asarray, ckpt["params"])
+        actor_rms = RunningMeanStd(
+            mean=jnp.asarray(ckpt["actor_rms"]["mean"], dtype=jnp.float32),
+            var=jnp.asarray(ckpt["actor_rms"]["var"], dtype=jnp.float32),
+            count=jnp.float32(ckpt["actor_rms"]["count"]),
+        )
+        critic_rms = RunningMeanStd(
+            mean=jnp.asarray(ckpt["critic_rms"]["mean"], dtype=jnp.float32),
+            var=jnp.asarray(ckpt["critic_rms"]["var"], dtype=jnp.float32),
+            count=jnp.float32(ckpt["critic_rms"]["count"]),
+        )
+        print(
+            f"[PPO] Resumed weights & RMS from {cfg.resume_from} "
+            f"(prev steps={ckpt.get('env_steps', 0):,})"
+        )
+
     opt_state = optimizer.init(params)
     total_params = sum(x.size for x in jax.tree_util.tree_leaves(params))
     actor_param_tree = {k: v for k, v in params["params"].items() if k != "critic_net"}
     actor_params = sum(x.size for x in jax.tree_util.tree_leaves(actor_param_tree))
+
+    use_actor_rms = not isinstance(model, AsymmetricHeteroGNNActorCritic)
 
     v_reset = jax.vmap(env.reset)
     v_step = jax.vmap(env.step)
@@ -157,8 +183,8 @@ def train_ppo(
     train_state = TrainState(
         params=params,
         opt_state=opt_state,
-        actor_rms=RunningMeanStd.create(env.actor_obs_dim),
-        critic_rms=RunningMeanStd.create(env.critic_obs_dim),
+        actor_rms=actor_rms,
+        critic_rms=critic_rms,
         env_state=env_state,
         rng=rng,
         update_idx=jnp.int32(0),
@@ -304,25 +330,61 @@ def train_ppo(
         )
 
         # Update observation RMS *after* PPO epochs so rollout vs update ratios stay exact
-        new_actor_rms = actor_rms.update(flat_a_obs)
+        # Keep actor_rms at identity (0, 1) for Metric HeteroGNN to preserve physical units
+        new_actor_rms = actor_rms.update(flat_a_obs) if use_actor_rms else actor_rms
         new_critic_rms = critic_rms.update(flat_c_obs)
 
         pg_l, v_l, ent_l, kl_l, clip_l, std_l = [jnp.mean(x) for x in aux_epochs]
+
+        if isinstance(model, AsymmetricHeteroGNNActorCritic):
+            role_ls = jnp.clip(
+                new_params["params"]["role_log_std"],
+                model.min_log_std,
+                model.max_log_std,
+            )
+            std_by_role = jnp.exp(role_ls)
+        else:
+            joint_ls = jnp.clip(
+                new_params["params"]["log_std"],
+                model.min_log_std,
+                model.max_log_std,
+            )
+            joint_std = jnp.exp(joint_ls)
+            std_by_role = jnp.array(
+                [
+                    jnp.mean(joint_std[0::3]),
+                    jnp.mean(joint_std[1::3]),
+                    jnp.mean(joint_std[2::3]),
+                ],
+                dtype=jnp.float32,
+            )
+
         stats = {
-            "step_rew": jnp.mean(rewards_b),
-            "lin_err": jnp.mean(env_metrics_b["lin_vel_err"]),
-            "ang_err": jnp.mean(env_metrics_b["ang_vel_err"]),
-            "track_lin": jnp.mean(env_metrics_b["track_lin_vel"]),
-            "air_time": jnp.mean(env_metrics_b["feet_air_time"]),
-            "base_z": jnp.mean(env_metrics_b["base_z"]),
-            "term_per_1k": jnp.mean(terminated_b) * 1000.0,
-            "pg_loss": pg_l,
-            "v_loss": v_l,
-            "entropy": ent_l,
-            "kl": kl_l,
-            "clip_frac": clip_l,
-            "std": std_l,
+            k: (
+                jnp.max(v)
+                if k == "torque_max"
+                else jnp.mean(v, axis=(0, 1))
+            )
+            for k, v in env_metrics_b.items()
         }
+        stats.update(
+            {
+                "step_rew": jnp.mean(rewards_b),
+                "lin_err": jnp.mean(env_metrics_b["lin_vel_err"]),
+                "ang_err": jnp.mean(env_metrics_b["ang_vel_err"]),
+                "track_lin": jnp.mean(env_metrics_b["track_lin_vel"]),
+                "air_time": jnp.mean(env_metrics_b["feet_air_time"]),
+                "term_per_1k": jnp.mean(terminated_b) * 1000.0,
+                "trunc_per_1k": jnp.mean(truncated_b) * 1000.0,
+                "pg_loss": pg_l,
+                "v_loss": v_l,
+                "entropy": ent_l,
+                "kl": kl_l,
+                "clip_frac": clip_l,
+                "std": std_l,
+                "std_by_role": std_by_role,
+            }
+        )
 
         next_ts = TrainState(
             params=new_params,
@@ -345,10 +407,11 @@ def train_ppo(
         f"Starting Asymmetric PPO | envs={cfg.num_envs}, rollout={cfg.rollout_steps} "
         f"({steps_per_update:,} steps/update) | total={num_updates * steps_per_update:,} steps"
     )
+    rms_mode = "Welford" if use_actor_rms else "identity (metric GNN)"
     print(
         f"Actor obs={env.actor_obs_dim}, Critic obs={env.critic_obs_dim}, "
         f"Action={env.action_dim} | Actor params={actor_params:,} (Total={total_params:,}) "
-        f"| Checkpoints -> {cfg.checkpoint_dir}"
+        f"| actor_rms={rms_mode} | Checkpoints -> {cfg.checkpoint_dir}"
     )
     header = (
         f"{'upd':>5} | {'steps':>10} | {'SPS':>8} | {'rew':>7} | {'lin_err':>7} | "
@@ -358,81 +421,96 @@ def train_ppo(
     print(header)
     print("-" * len(header))
 
+    tb = TBLogger(cfg.tb_log_dir, enabled=cfg.tb_log_dir is not None)
     best_rew = -float("inf")
     updates_done = 0
     t_start = time.time()
 
-    while updates_done < num_updates:
-        t_chunk = time.time()
-        if num_updates - updates_done >= cfg.log_interval:
-            train_state, chunk_stats = run_chunk(train_state)
-            chunk_len = cfg.log_interval
-        else:
-            train_state, step_stats = jit_step(train_state)
-            chunk_stats = {k: v[None] for k, v in step_stats.items()}
-            chunk_len = 1
+    try:
+        while updates_done < num_updates:
+            t_chunk = time.time()
+            if num_updates - updates_done >= cfg.log_interval:
+                train_state, chunk_stats = run_chunk(train_state)
+                chunk_len = cfg.log_interval
+            else:
+                train_state, step_stats = jit_step(train_state)
+                chunk_stats = {k: v[None] for k, v in step_stats.items()}
+                chunk_len = 1
 
-        jax.block_until_ready(train_state.params)
-        dt = time.time() - t_chunk
-        updates_done += chunk_len
-        env_steps = updates_done * steps_per_update
-        sps = (chunk_len * steps_per_update) / max(dt, 1e-6)
+            jax.block_until_ready(train_state.params)
+            dt = time.time() - t_chunk
+            updates_done += chunk_len
+            env_steps = updates_done * steps_per_update
+            sps = (chunk_len * steps_per_update) / max(dt, 1e-6)
 
-        m = {k: float(jnp.mean(v)) for k, v in chunk_stats.items()}
-        print(
-            f"{updates_done:5d} | {env_steps:10,d} | {sps:8,.0f} | "
-            f"{m['step_rew']:7.4f} | {m['lin_err']:7.3f} | {m['ang_err']:7.3f} | "
-            f"{m['track_lin']:5.3f} | {m['air_time']:6.3f} | {m['base_z']:5.3f} | "
-            f"{m['term_per_1k']:7.2f} | {m['std']:5.3f} | {m['kl']:6.4f} | {m['v_loss']:7.4f}"
-        )
-
-        if isinstance(model, AsymmetricHeteroGNNActorCritic):
-            model_cfg = {
-                "arch": "asymmetric_heterognn",
-                "history_len": model.history_len,
-                "d_model": model.d_model,
-                "num_heads": model.num_heads,
-                "num_layers": model.num_layers,
-                "critic_hidden": model.critic_hidden,
-                "graph": model.graph.to_dict(),
+            tb_metrics = {
+                k: np.asarray(
+                    jnp.max(v, axis=0) if k == "torque_max" else jnp.mean(v, axis=0)
+                )
+                for k, v in chunk_stats.items()
             }
-        else:
-            model_cfg = {
-                "arch": "asymmetric_mlp",
-                "action_dim": model.action_dim,
-                "actor_hidden": model.actor_hidden,
-                "critic_hidden": model.critic_hidden,
+            tb_metrics["sps"] = np.asarray(sps, dtype=np.float64)
+            tb.log_training_metrics(env_steps, tb_metrics)
+
+            m = {k: float(v) for k, v in tb_metrics.items() if v.ndim == 0}
+            print(
+                f"{updates_done:5d} | {env_steps:10,d} | {sps:8,.0f} | "
+                f"{m['step_rew']:7.4f} | {m['lin_err']:7.3f} | {m['ang_err']:7.3f} | "
+                f"{m['track_lin']:5.3f} | {m['air_time']:6.3f} | {m['base_z']:5.3f} | "
+                f"{m['term_per_1k']:7.2f} | {m['std']:5.3f} | {m['kl']:6.4f} | {m['v_loss']:7.4f}"
+            )
+
+            if isinstance(model, AsymmetricHeteroGNNActorCritic):
+                model_cfg = {
+                    "arch": "asymmetric_heterognn",
+                    "history_len": model.history_len,
+                    "d_model": model.d_model,
+                    "num_heads": model.num_heads,
+                    "num_layers": model.num_layers,
+                    "critic_hidden": model.critic_hidden,
+                    "graph": model.graph.to_dict(),
+                }
+            else:
+                model_cfg = {
+                    "arch": "asymmetric_mlp",
+                    "action_dim": model.action_dim,
+                    "actor_hidden": model.actor_hidden,
+                    "critic_hidden": model.critic_hidden,
+                }
+
+            ckpt_payload = {
+                "params": train_state.params,
+                "actor_rms": {
+                    "mean": train_state.actor_rms.mean,
+                    "var": train_state.actor_rms.var,
+                    "count": train_state.actor_rms.count,
+                },
+                "critic_rms": {
+                    "mean": train_state.critic_rms.mean,
+                    "var": train_state.critic_rms.var,
+                    "count": train_state.critic_rms.count,
+                },
+                "env_cfg": {
+                    "xml_path": env.cfg.xml_path,
+                    "decimation": env.cfg.decimation,
+                    "action_scale": env.cfg.action_scale,
+                    "action_clip": env.cfg.action_clip,
+                    "history_len": env.cfg.history_len,
+                },
+                "model_cfg": model_cfg,
+                "env_steps": env_steps,
+                "metrics": m,
             }
 
-        ckpt_payload = {
-            "params": train_state.params,
-            "actor_rms": {
-                "mean": train_state.actor_rms.mean,
-                "var": train_state.actor_rms.var,
-                "count": train_state.actor_rms.count,
-            },
-            "critic_rms": {
-                "mean": train_state.critic_rms.mean,
-                "var": train_state.critic_rms.var,
-                "count": train_state.critic_rms.count,
-            },
-            "env_cfg": {
-                "xml_path": env.cfg.xml_path,
-                "decimation": env.cfg.decimation,
-                "action_scale": env.cfg.action_scale,
-                "history_len": env.cfg.history_len,
-            },
-            "model_cfg": model_cfg,
-            "env_steps": env_steps,
-            "metrics": m,
-        }
+            if (updates_done % cfg.save_interval == 0) or (updates_done == num_updates):
+                save_checkpoint(os.path.join(cfg.checkpoint_dir, "latest.pkl"), ckpt_payload)
+                tb.flush()
 
-        if (updates_done % cfg.save_interval == 0) or (updates_done == num_updates):
-            save_checkpoint(os.path.join(cfg.checkpoint_dir, "latest.pkl"), ckpt_payload)
-
-        if m["term_per_1k"] < 5.0 and m["step_rew"] > best_rew and updates_done >= cfg.log_interval:
-            best_rew = m["step_rew"]
-            save_checkpoint(os.path.join(cfg.checkpoint_dir, "best.pkl"), ckpt_payload)
+            if m["term_per_1k"] < 5.0 and m["step_rew"] > best_rew and updates_done >= cfg.log_interval:
+                best_rew = m["step_rew"]
+                save_checkpoint(os.path.join(cfg.checkpoint_dir, "best.pkl"), ckpt_payload)
+    finally:
+        tb.close()
 
     elapsed = time.time() - t_start
     print(f"\nTraining complete in {elapsed / 60.0:.2f} min. Best safe step_rew={best_rew:.4f}")

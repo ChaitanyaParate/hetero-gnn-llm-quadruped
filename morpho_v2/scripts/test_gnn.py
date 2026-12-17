@@ -47,7 +47,7 @@ def main() -> None:
         history_len=env.cfg.history_len,
         d_model=64,
         num_heads=4,
-        num_layers=3,
+        num_layers=2,
     )
     rng = jax.random.PRNGKey(0)
     dummy_a = jnp.zeros((2, env.actor_obs_dim), dtype=jnp.float32)

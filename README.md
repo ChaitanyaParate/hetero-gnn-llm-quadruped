@@ -12,6 +12,11 @@ A research project combining Graph Neural Networks (GNN), Proximal Policy Optimi
 
 ## Table of Contents
 
+- [Morpho-V2 Architecture (Active Branch: \`morpho-v2\`)](#morpho-v2-architecture-active-branch-morpho-v2)
+  - [End-to-End System Architecture (Phase A + Phase B)](#end-to-end-system-architecture-phase-a--phase-b)
+  - [Asymmetric Metric HeteroGNN Actor-Critic](#asymmetric-metric-heterognn-actor-critic)
+  - [V1 vs. Morpho-V2 Engineering Upgrades](#v1-vs-morpho-v2-engineering-upgrades)
+  - [Morpho-V2 Milestone Status](#morpho-v2-milestone-status)
 - [Key Result](#key-result)
 - [Architecture Overview](#architecture-overview)
 - [How It Works](#how-it-works)
@@ -43,6 +48,112 @@ A research project combining Graph Neural Networks (GNN), Proximal Policy Optimi
 - [Research Status](#research-status)
 
 ---
+
+## Morpho-V2 Architecture (Active Branch: `morpho-v2`)
+
+Pure-RL locomotion, 3D LiDAR stair climbing, RGB-LiDAR sensor fusion, and natural-language navigation on **`anybotics_anymal_c`** using **MuJoCo MJX + JAX/Flax** for GPU training and a **hand-typed ROS 2 Jazzy C++ stack** (`libmujoco` + CPU ONNX Runtime + Ollama `qwen2.5:3b`) on an RTX 5060 (8 GB VRAM). See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for the full 20-day execution roadmap.
+
+### End-to-End System Architecture (Phase A + Phase B)
+
+```mermaid
+flowchart TD
+    subgraph PhaseA["Phase A: Pure-RL GPU Training (MuJoCo MJX + JAX/Flax)"]
+        MJCF["ANYmal-C MJCF (anymal_c_v2.xml) - Native position actuators @ 500 Hz, Torso Collision (group=3)"]
+        ARENA["Multi-Tile Box-Stair Arena + Spawn Curriculum\n4-16 cm Stairs | Noisy 9x7 2.5D Elevation Scan"]
+        PPO["Asymmetric PPO (2,048 Envs)\nWelford RMS | Truncation-Aware GAE"]
+        GNN["Metric HeteroGNN Actor (50 Hz)\nExport policy.onnx (Dynamic N, E Axes)"]
+
+        MJCF --> ARENA
+        ARENA --> PPO
+        PPO --> GNN
+    end
+
+    subgraph PhaseB["Phase B: ROS 2 Jazzy C++ Stack (Zero Sim-to-Sim Gap)"]
+        SIM["mujoco_sim_cpp (libmujoco @ 500 Hz Physics Thread)\n3D LiDAR (mj_multiRay, +15 to -65 deg, geomgroup={1,0,0,0,0,0})\n15-20 Hz Separate GL Thread RGB Camera (head_cam)"]
+        ELEV["elevation_map_cpp\nRolling Ego-Centric 2.5D Grid (9x7)\nTraversability: <=18 cm Stairs vs >25 cm Walls"]
+        POLICY["rl_policy_cpp (CPU ONNX RT @ 50 Hz, 0 MB VRAM)\nmorpho_graph_cpp + Gravity/Joint History"]
+        YOLO["vision_yolo_node\nYOLOv8 2D Bounding Boxes"]
+        FUSION["lidar_cam_fusion_cpp\nProject 3D LiDAR -> RGB via Fixed base Extrinsic"]
+        LLM["llm_planner_node (Ollama qwen2.5:3b)\nTask State Machine"]
+        NAV["nav_controller_cpp\nTraversability-Aware Avoidance + Stair Alignment"]
+
+        SIM -->|"/joint_states, /odom, /imu"| POLICY
+        SIM -->|"/lidar/points (PointCloud2)"| ELEV
+        SIM -->|"/lidar/points (PointCloud2)"| FUSION
+        SIM -->|"/camera/image_raw, /camera_info"| YOLO
+        ELEV -->|"9x7 Local Heightmap"| POLICY
+        ELEV -->|"Traversability & 360 Clearances"| NAV
+        YOLO -->|"/detections_2d"| FUSION
+        FUSION -->|"/scene_objects (3D)"| LLM
+        LLM -->|"Goal Waypoint"| NAV
+        NAV -->|"/cmd_vel (Twist)"| POLICY
+        POLICY -->|"/joint_targets (50 Hz)"| SIM
+    end
+
+    GNN -->|"policy.onnx"| POLICY
+```
+
+### Asymmetric Metric HeteroGNN Actor-Critic
+
+```mermaid
+flowchart LR
+    subgraph Actor["Actor Network (Deployed to policy.onnx - Morphology-Agnostic)"]
+        OBS["actor_obs (129-D)\n3-Step History + cmd (vx*, vy*, wz*)\nNo base linear vel v_b"]
+        BASE_IN["Base Dynamic (21-D)\n3 x (g_b, w_b) + cmd"]
+        J_IN["Per-Joint Input (J x 21-D)\n3 x (q_off, q_dot, a_prev) + 12-D Metric URDF\n(anchor m, axis, q_nom, role, mass, torque)"]
+        ENC_B["base_encoder\nDense(64) + LayerNorm + ELU"]
+        ENC_J["Shared joint_encoder\nDense(64) + LayerNorm + ELU"]
+        GAT["3 x Edge-Conditioned GATv2 (4 Heads)\nSelf + Base-Hub + Tree (6-D Metric Edges)\nONNX-Clean Dense Masking"]
+        HEAD["Shared Action Head (64 -> 32 -> 1)\n+ Role log_std [HAA, HFE, KFE]"]
+        ACT["ctrl = q_nom + 0.5 * a (50 Hz)"]
+
+        OBS --> BASE_IN
+        OBS --> J_IN
+        BASE_IN --> ENC_B
+        J_IN --> ENC_J
+        ENC_B --> GAT
+        ENC_J --> GAT
+        GAT --> HEAD
+        HEAD --> ACT
+    end
+
+    subgraph Critic["Privileged Critic (Training Only - Discarded at Export)"]
+        C_OBS["critic_obs (137-D)\nactor_obs + [v_b (3), z - 0.53 (1), 4x foot contacts]"]
+        C_MLP["Critic MLP (256 -> 256 -> 128 -> 1)"]
+        VAL["Value Estimate V(s)"]
+
+        C_OBS --> C_MLP
+        C_MLP --> VAL
+    end
+```
+
+### V1 vs. Morpho-V2 Engineering Upgrades
+
+| Component | V1 (PyBullet / Gazebo Archive) | Morpho-V2 (`morpho-v2`) |
+|---|---|---|
+| **Robot & Sim Stack** | PyBullet (train) → Gazebo (deploy) | Unified **MuJoCo MJX** (train) → **`libmujoco` C++** (deploy), zero sim-to-sim gap |
+| **Control Law** | Hardcoded 12-oscillator CPG + IMU PD overrides | **Pure RL** targeting native `<position>` actuators (`50 Hz` policy / `500 Hz` implicit PD) |
+| **Actor Observations** | Single-frame obs including linear velocity + `wy = 0` | **Option B Asymmetric Actor-Critic**: 3-step proprio history + omni `(vx*, vy*, wz*)` (no `v_b` in actor) |
+| **Graph Encoding** | Per-URDF z-scored features (`torch_geometric`) | **True metric physical units** + ONNX-clean dense-masked **JAX/Flax Edge-GATv2** + role-based `log_std` |
+| **Perception & Stairs** | Depth-only ROI (floor false positives) | Single downward-biased 3D LiDAR (`+15°` to `-65°`, `geomgroup`) + rolling 2.5D map + RGB-LiDAR fusion |
+| **Training Throughput** | 1 serial CPU env (`~12M` steps in hours) | **2,048 parallel GPU envs** (`145k–171k` policy SPS; `50M` steps in **~6 min** on RTX 5060) |
+| **ROS 2 & LLM Runtime** | Python ROS 2 nodes + `qwen2.5:7b` | Hand-typed **ROS 2 Jazzy C++** + CPU ONNX RT (`0 MB` VRAM) + **`qwen2.5:3b`** (~1.9 GB) |
+
+### Morpho-V2 Milestone Status
+
+| Phase / Day | Milestone | Status |
+|---|---|---|
+| **Day 1** | RTX 5060 (`sm_120`) JAX/MJX GPU setup + `anybotics_anymal_c` + `qwen2.5:3b` | ✅ Complete (`2.16M` physics steps/s) |
+| **Day 2** | Pure-RL Asymmetric MJX flat env (`anymal_c_v2.xml` w/ torso collision) | ✅ Complete (`137k` policy SPS, `0` standing falls) |
+| **Day 3a** | Asymmetric PPO + Flax MLP flat-ground sanity check (`50M` steps) | ✅ Complete (**6.60 min**, `rew=0.0346`, `trk_v=0.897`, `term/1k=0.00–0.04`; 5 modes verified in viewer) |
+| **Day 3b** | Metric HeteroGNN Actor-Critic + zero-shot `12→18 DOF` test | 🚧 Implemented (`robot_graph.py`, `networks.py`, `test_gnn.py`) — ready for verification & `50M` training |
+| **Day 4** | Domain randomization & push recovery | ⏳ Planned |
+| **Days 5–8** | Multi-tile box-stair curriculum + noisy `9x7` heightscan + `demo_apartment.xml` + `policy.onnx` | ⏳ Planned |
+| **Days 9–20** | Hand-typed ROS 2 Jazzy C++ stack + 3D LiDAR/RGB fusion + `qwen2.5:3b` nav | ⏳ Planned |
+
+---
+
+> **Note:** Everything below documents the **published V1 baseline** (`PyBullet` / `Gazebo`, preserved intact on `main` and in `morpho_gnn_robot/`).
 
 ## Key Result
 
