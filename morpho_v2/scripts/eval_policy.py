@@ -88,6 +88,7 @@ def main() -> None:
     decimation = int(env_cfg["decimation"])
     action_scale = float(env_cfg["action_scale"])
     action_clip = float(env_cfg.get("action_clip", 1.0))
+    action_filter_alpha = float(env_cfg.get("action_filter_alpha", 1.0))
     history_len = int(env_cfg["history_len"])
     control_dt = float(m.opt.timestep) * decimation
 
@@ -165,104 +166,111 @@ def main() -> None:
 
     tb = TBLogger(args.tb_dir, enabled=args.tb_dir is not None)
     try:
-        with mujoco.viewer.launch_passive(m, d) as viewer:
-            sim_t = 0.0
-            step_idx = 0
-            last_log_t = -1.0
-            push_idx = 0
-            push_dirs = np.array(
-                [
-                    [0.0, 1.0],
-                    [0.0, -1.0],
-                    [1.0, 0.0],
-                    [-1.0, 0.0],
-                    [0.7071, 0.7071],
-                    [-0.7071, -0.7071],
-                ],
-                dtype=np.float32,
-            )
-            push_every = max(1, int(round(args.push_interval / control_dt)))
-            while viewer.is_running():
-                loop_start = time.time()
+        try:
+            with mujoco.viewer.launch_passive(m, d) as viewer:
+                sim_t = 0.0
+                step_idx = 0
+                last_log_t = -1.0
+                push_idx = 0
+                push_dirs = np.array(
+                    [
+                        [0.0, 1.0],
+                        [0.0, -1.0],
+                        [1.0, 0.0],
+                        [-1.0, 0.0],
+                        [0.7071, 0.7071],
+                        [-0.7071, -0.7071],
+                    ],
+                    dtype=np.float32,
+                )
+                push_every = max(1, int(round(args.push_interval / control_dt)))
+                while viewer.is_running():
+                    loop_start = time.time()
 
-                if args.push and step_idx > 0 and (step_idx % push_every == 0):
-                    dv = args.push_vel * push_dirs[push_idx % len(push_dirs)]
-                    d.qvel[0] += dv[0]
-                    d.qvel[1] += dv[1]
-                    push_idx += 1
-                    print(f"[PUSH t={sim_t:5.1f}s] dv=({dv[0]:+.2f}, {dv[1]:+.2f}) m/s")
+                    if args.push and step_idx > 0 and (step_idx % push_every == 0):
+                        dv = args.push_vel * push_dirs[push_idx % len(push_dirs)]
+                        d.qvel[0] += dv[0]
+                        d.qvel[1] += dv[1]
+                        push_idx += 1
+                        print(f"[PUSH t={sim_t:5.1f}s] dv=({dv[0]:+.2f}, {dv[1]:+.2f}) m/s")
 
-                if fixed_cmd is not None:
-                    mode, cmd = "FIXED", fixed_cmd
-                else:
-                    mode, cmd = scheduled_command(sim_t)
+                    if fixed_cmd is not None:
+                        mode, cmd = "FIXED", fixed_cmd
+                    else:
+                        mode, cmd = scheduled_command(sim_t)
 
-                frame, lin_vel_b, ang_vel_b = build_frame(last_action)
-                history = np.concatenate([frame[None, :], history[:-1]], axis=0)
-                obs = np.concatenate([history.reshape(-1), cmd], axis=0)
-                norm_obs = np.clip((obs - rms_mean) / rms_std, -10.0, 10.0)
+                    frame, lin_vel_b, ang_vel_b = build_frame(last_action)
+                    history = np.concatenate([frame[None, :], history[:-1]], axis=0)
+                    obs = np.concatenate([history.reshape(-1), cmd], axis=0)
+                    norm_obs = np.clip((obs - rms_mean) / rms_std, -10.0, 10.0)
 
-                action = np.asarray(act_deterministic(jnp.asarray(norm_obs)), dtype=np.float32)
-                d.ctrl[:] = q_nom + action_scale * action
-                last_action = action
-
-                for _ in range(decimation):
-                    mujoco.mj_step(m, d)
-                sim_t += control_dt
-                step_idx += 1
-                viewer.sync()
-
-                if tb.active:
-                    q_post = d.qpos[3:7]
-                    euler_deg = quat_to_euler_xyz_np(q_post)
-                    lv_post = quat_rotate_inv_np(q_post, d.qvel[0:3])
-                    av_post = d.qvel[3:6]
-                    foot_z = (
-                        d.geom_xpos[foot_geom_ids, 2]
-                        if len(foot_geom_ids) == 4
-                        else np.zeros(4, dtype=np.float32)
+                    raw_action = np.asarray(act_deterministic(jnp.asarray(norm_obs)), dtype=np.float32)
+                    action = (
+                        action_filter_alpha * raw_action
+                        + (1.0 - action_filter_alpha) * last_action
                     )
-                    tb.log_eval_step(
-                        step_idx,
-                        {
-                            "pos_x": d.qpos[0],
-                            "pos_y": d.qpos[1],
-                            "pos_z": d.qpos[2],
-                            "quat_w": q_post[0],
-                            "quat_x": q_post[1],
-                            "quat_y": q_post[2],
-                            "quat_z": q_post[3],
-                            "roll_deg": euler_deg[0],
-                            "pitch_deg": euler_deg[1],
-                            "yaw_deg": euler_deg[2],
-                            "vx": lv_post[0],
-                            "vy": lv_post[1],
-                            "vz": lv_post[2],
-                            "wx": av_post[0],
-                            "wy": av_post[1],
-                            "wz": av_post[2],
-                            "cmd_vx": cmd[0],
-                            "cmd_vy": cmd[1],
-                            "cmd_wz": cmd[2],
-                            "q_pos": d.qpos[7:],
-                            "torques": d.actuator_force,
-                            "actions": action,
-                            "foot_z": foot_z,
-                        },
-                    )
+                    d.ctrl[:] = q_nom + action_scale * action
+                    last_action = action
 
-                if sim_t - last_log_t >= 1.0:
-                    last_log_t = sim_t
-                    print(
-                        f"t={sim_t:5.1f}s [{mode:8s}] | "
-                        f"cmd=({cmd[0]:+.2f}, {cmd[1]:+.2f}, {cmd[2]:+.2f}) | "
-                        f"act=({lin_vel_b[0]:+.2f}, {lin_vel_b[1]:+.2f}, {ang_vel_b[2]:+.2f}) | "
-                        f"z={d.qpos[2]:.3f}m"
-                    )
+                    for _ in range(decimation):
+                        mujoco.mj_step(m, d)
+                    sim_t += control_dt
+                    step_idx += 1
+                    viewer.sync()
 
-                rem = control_dt - (time.time() - loop_start)
-                if rem > 0:
-                    time.sleep(rem)
+                    if tb.active:
+                        q_post = d.qpos[3:7]
+                        euler_deg = quat_to_euler_xyz_np(q_post)
+                        lv_post = quat_rotate_inv_np(q_post, d.qvel[0:3])
+                        av_post = d.qvel[3:6]
+                        foot_z = (
+                            d.geom_xpos[foot_geom_ids, 2]
+                            if len(foot_geom_ids) == 4
+                            else np.zeros(4, dtype=np.float32)
+                        )
+                        tb.log_eval_step(
+                            step_idx,
+                            {
+                                "pos_x": d.qpos[0],
+                                "pos_y": d.qpos[1],
+                                "pos_z": d.qpos[2],
+                                "quat_w": q_post[0],
+                                "quat_x": q_post[1],
+                                "quat_y": q_post[2],
+                                "quat_z": q_post[3],
+                                "roll_deg": euler_deg[0],
+                                "pitch_deg": euler_deg[1],
+                                "yaw_deg": euler_deg[2],
+                                "vx": lv_post[0],
+                                "vy": lv_post[1],
+                                "vz": lv_post[2],
+                                "wx": av_post[0],
+                                "wy": av_post[1],
+                                "wz": av_post[2],
+                                "cmd_vx": cmd[0],
+                                "cmd_vy": cmd[1],
+                                "cmd_wz": cmd[2],
+                                "q_pos": d.qpos[7:],
+                                "torques": d.actuator_force,
+                                "actions": action,
+                                "foot_z": foot_z,
+                            },
+                        )
+
+                    if sim_t - last_log_t >= 1.0:
+                        last_log_t = sim_t
+                        print(
+                            f"t={sim_t:5.1f}s [{mode:8s}] | "
+                            f"cmd=({cmd[0]:+.2f}, {cmd[1]:+.2f}, {cmd[2]:+.2f}) | "
+                            f"act=({lin_vel_b[0]:+.2f}, {lin_vel_b[1]:+.2f}, {ang_vel_b[2]:+.2f}) | "
+                            f"z={d.qpos[2]:.3f}m"
+                        )
+
+                    rem = control_dt - (time.time() - loop_start)
+                    if rem > 0:
+                        time.sleep(rem)
+        except KeyboardInterrupt:
+            pass
     finally:
         tb.close()
 

@@ -51,6 +51,7 @@ class EnvConfig:
     episode_length: int = 1000  # 20.0 s at 50 Hz
     action_scale: float = 0.5  # ctrl = q_nom + action_scale * action
     action_clip: float = 2.5  # Allow |KFE| up to ~2.0 rad for swing/stair clearance
+    action_filter_alpha: float = 0.6  # 1st-order EMA LPF at 50 Hz (~12 Hz cutoff)
     history_len: int = 3
     cmd_resample_steps: int = 250  # Resample target command every 5.0 s
     stand_prob: float = 0.15  # Probability of zero-velocity stand command
@@ -101,7 +102,10 @@ class EnvConfig:
     w_ang_vel_xy: float = -0.05
     w_orientation: float = -3.0
     w_torques: float = -2.0e-5
-    w_action_rate: float = -0.04
+    w_action_rate: float = -0.10
+    w_action_smooth2: float = -0.05
+    w_dof_acc: float = -1.0e-6
+    w_dof_vel: float = -1.5e-3
     w_dof_pos_dev: float = -0.08
     w_stand_still: float = -1.5
     w_feet_slip: float = -0.25
@@ -471,6 +475,9 @@ class AnymalEnv:
             "pen_orientation": zero_f,
             "pen_torques": zero_f,
             "pen_action_rate": zero_f,
+            "pen_action_smooth2": zero_f,
+            "pen_dof_acc": zero_f,
+            "pen_dof_vel": zero_f,
             "pen_dof_pos_dev": zero_f,
             "pen_stand_still": zero_f,
             "pen_feet_slip": zero_f,
@@ -557,8 +564,13 @@ class AnymalEnv:
             state.dr_friction, state.dr_mass_scale, state.dr_kp_scale
         )
 
-        action = jnp.clip(action, -self.cfg.action_clip, self.cfg.action_clip)
-        ctrl = self.q_nom + self.cfg.action_scale * action
+        prev_qdot = state.data.qvel[6:]
+        prev2_action = state.proprio_history[1, 30:42]
+
+        raw_action = jnp.clip(action, -self.cfg.action_clip, self.cfg.action_clip)
+        alpha = self.cfg.action_filter_alpha
+        filtered_action = alpha * raw_action + (1.0 - alpha) * state.last_action
+        ctrl = self.q_nom + self.cfg.action_scale * filtered_action
         data = state.data.replace(ctrl=ctrl)
 
         if self.cfg.enable_pushes:
@@ -607,7 +619,7 @@ class AnymalEnv:
             foot_pos,
             contact,
         ) = self._compute_kinematics_and_obs(
-            data, action, state.proprio_history, state.command, k_obs
+            data, filtered_action, state.proprio_history, state.command, k_obs
         )
 
         # --- Reward terms (Rudin et al. style) ---
@@ -697,7 +709,13 @@ class AnymalEnv:
         r_ang_vel_xy = jnp.sum(jnp.square(ang_vel_b[:2]))
         r_orientation = jnp.sum(jnp.square(g_b[:2]))
         r_torques = jnp.sum(jnp.square(data.actuator_force))
-        r_action_rate = jnp.sum(jnp.square(action - state.last_action))
+        r_action_rate = jnp.sum(jnp.square(raw_action - state.last_action))
+        r_action_smooth2 = jnp.sum(
+            jnp.square(filtered_action - 2.0 * state.last_action + prev2_action)
+        )
+        qddot = jnp.clip((data.qvel[6:] - prev_qdot) / self.control_dt, -2000.0, 2000.0)
+        r_dof_acc = jnp.sum(jnp.square(qddot))
+        r_dof_vel = jnp.sum(jnp.square(data.qvel[6:]))
         r_dof_pos_dev = jnp.sum(jnp.square(q_post_err[1::3])) + jnp.sum(
             jnp.square(q_post_err[2::3])
         )
@@ -725,6 +743,9 @@ class AnymalEnv:
             + cfg.w_orientation * r_orientation
             + cfg.w_torques * r_torques
             + cfg.w_action_rate * r_action_rate
+            + cfg.w_action_smooth2 * r_action_smooth2
+            + cfg.w_dof_acc * r_dof_acc
+            + cfg.w_dof_vel * r_dof_vel
             + cfg.w_dof_pos_dev * r_dof_pos_dev
             + cfg.w_stand_still * r_stand_still
             + cfg.w_feet_slip * r_feet_slip
@@ -795,6 +816,9 @@ class AnymalEnv:
             "pen_orientation": safe_s(cfg.w_orientation * r_orientation),
             "pen_torques": safe_s(cfg.w_torques * r_torques),
             "pen_action_rate": safe_s(cfg.w_action_rate * r_action_rate),
+            "pen_action_smooth2": safe_s(cfg.w_action_smooth2 * r_action_smooth2),
+            "pen_dof_acc": safe_s(cfg.w_dof_acc * r_dof_acc),
+            "pen_dof_vel": safe_s(cfg.w_dof_vel * r_dof_vel),
             "pen_dof_pos_dev": safe_s(cfg.w_dof_pos_dev * r_dof_pos_dev),
             "pen_stand_still": safe_s(cfg.w_stand_still * r_stand_still),
             "pen_feet_slip": safe_s(cfg.w_feet_slip * r_feet_slip),
@@ -839,7 +863,7 @@ class AnymalEnv:
             "q_off_abs": safe_v(jnp.abs(data.qpos[7:] - self.q_nom)),
             "q_dot_abs": safe_v(jnp.abs(data.qvel[6:])),
             "torque_abs": safe_v(torque_abs),
-            "action_abs": jnp.abs(action).astype(jnp.float32),
+            "action_abs": jnp.abs(filtered_action).astype(jnp.float32),
             "foot_z": safe_v(foot_pos[:, 2]),
             "foot_contact": contact.astype(jnp.float32),
             "foot_slip": safe_v(per_foot_slip),
@@ -856,7 +880,7 @@ class AnymalEnv:
             done=done_bool.astype(jnp.float32),
             terminated=terminated_bool.astype(jnp.float32),
             truncated=truncated_bool.astype(jnp.float32),
-            last_action=select(reset_state.last_action, action),
+            last_action=select(reset_state.last_action, filtered_action),
             proprio_history=select(reset_state.proprio_history, next_history),
             command=select(reset_state.command, next_cmd),
             feet_air_time=select(reset_state.feet_air_time, next_air_time),

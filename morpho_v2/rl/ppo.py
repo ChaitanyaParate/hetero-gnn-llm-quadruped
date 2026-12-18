@@ -495,6 +495,7 @@ def train_ppo(
                     "decimation": env.cfg.decimation,
                     "action_scale": env.cfg.action_scale,
                     "action_clip": env.cfg.action_clip,
+                    "action_filter_alpha": env.cfg.action_filter_alpha,
                     "history_len": env.cfg.history_len,
                 },
                 "model_cfg": model_cfg,
