@@ -1,967 +1,354 @@
-# Constrained Zero-Shot Morphological Transfer for Legged Locomotion via Heterogeneous Graph Neural Networks
+# Relational Bias for Morphological Generalization (`morpho_v2`)
 
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20187567-blue.svg)](https://doi.org/10.5281/zenodo.20187567)
+> **Morphology-agnostic Pure-RL locomotion, 3D LiDAR stair climbing, dynamic-graph CPU ONNX deployment (`0.107 ms/step`), and autonomous multi-floor obstacle navigation on ANYmal-C (`J=12`) with verified zero-shot inference parity on an `18-DOF` Hexapod (`J=18`).**
 
-> **Zero-shot transfer of a locomotion policy from a 12-DOF quadruped to an 18-DOF hexapod — no retraining required. 500K-step fine-tuning yields a 3.8× reward gain.**
-
-A research project combining Graph Neural Networks (GNN), Proximal Policy Optimization (PPO), and Large Language Model (LLM) planning to create robot locomotion policies that generalize across different robot morphologies at inference time.
-
-
+Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physics steps/sec** in **MuJoCo MJX + JAX/Flax**, and deployed on CPU via a pure **`onnx.helper` Opset 17** dynamic graph (`291.9 KB`, **0 MB VRAM**) alongside a 10 Hz `mj_multiRay` 3D LiDAR rolling elevation mapper and Dijkstra traversability navigator.
 
 ---
 
 ## Table of Contents
 
-- [Morpho-V2 Architecture (Active Branch: \`morpho-v2\`)](#morpho-v2-architecture-active-branch-morpho-v2)
-  - [End-to-End System Architecture (Phase A + Phase B)](#end-to-end-system-architecture-phase-a--phase-b)
+- [Highlights & Verified Benchmarks](#highlights--verified-benchmarks)
+- [System Architecture](#system-architecture)
+  - [End-to-End Pipeline (Training → ONNX → Live / ROS 2 C++)](#end-to-end-pipeline-training--onnx--live--ros-2-c)
   - [Asymmetric Metric HeteroGNN Actor-Critic](#asymmetric-metric-heterognn-actor-critic)
-  - [V1 vs. Morpho-V2 Engineering Upgrades](#v1-vs-morpho-v2-engineering-upgrades)
-  - [Morpho-V2 Milestone Status](#morpho-v2-milestone-status)
-- [Key Result](#key-result)
-- [Architecture Overview](#architecture-overview)
 - [How It Works](#how-it-works)
-  - [1. URDF → Graph Conversion](#1-urdf--graph-conversion)
-  - [2. GNN Actor-Critic (SlimHeteroGNNActorCritic)](#2-gnn-actor-critic-slimheterognnactorcritic)
-  - [3. PyBullet Training Environment](#3-pybullet-training-environment)
-  - [4. PPO Training Pipeline](#4-ppo-training-pipeline)
-  - [5. Zero-Shot Morphology Transfer](#5-zero-shot-morphology-transfer)
-  - [6. LLM Planning Layer](#6-llm-planning-layer)
-  - [7. ROS2 / Gazebo Deployment Stack](#7-ros2--gazebo-deployment-stack)
-- [MLP Baseline & Why It Fails](#mlp-baseline--why-it-fails)
+  - [1. Metric Kinematic Graph (`robot_graph.py`)](#1-metric-kinematic-graph-robot_graphpy)
+  - [2. Pure-RL Asymmetric MJX Environment (`env_anymal.py`)](#2-pure-rl-asymmetric-mjx-environment-env_anymalpy)
+  - [3. Box-Stair Quilt & Two-Story Apartment (`terrain_arena.py`)](#3-box-stair-quilt--two-story-apartment-terrain_arenapy)
+  - [4. Asymmetric PPO & TensorBoard Logging (`ppo.py`, `tb_logger.py`)](#4-asymmetric-ppo--tensorboard-logging-ppopy-tb_loggerpy)
+  - [5. Pure-ONNX Dynamic-Graph Exporter (`export_onnx.py`)](#5-pure-onnx-dynamic-graph-exporter-export_onnxpy)
+  - [6. Live 3D LiDAR Mapping & Navigation (`demo_stairs_avoidance.py`)](#6-live-3d-lidar-mapping--navigation-demo_stairs_avoidancepy)
+- [Observation, Action & Reward Specification](#observation-action--reward-specification)
+- [Key Engineering Lessons Resolved](#key-engineering-lessons-resolved)
+- [Project Roadmap & Status](#project-roadmap--status)
+- [Hardware & Software Environment](#hardware--software-environment)
 - [Repository Structure](#repository-structure)
-- [🖥️ Test Environment](#️-test-environment)
-- [Installation & Running](#installation--running)
-  - [Option A — Docker (Recommended)](#option-a--docker-recommended)
-  - [Option B — Manual Install](#option-b--manual-install)
-- [Usage](#usage)
-  - [Train the GNN Policy](#train-the-gnn-policy)
-  - [Run LLM-Guided Policy (PyBullet)](#run-llm-guided-policy-pybullet)
-  - [Zero-Shot Hexapod Transfer](#zero-shot-hexapod-transfer)
-  - [Generate Hexapod URDF](#generate-hexapod-urdf)
-  - [Inspect a Checkpoint](#inspect-a-checkpoint)
-  - [ROS2 Launch (Gazebo)](#ros2-launch-gazebo)
-- [Hyperparameters](#hyperparameters)
-- [Observation & Action Spaces](#observation--action-spaces)
-- [Reward Function](#reward-function)
-- [Results & Plots](#results--plots)
-- [What Is Tracked by Git](#what-is-tracked-by-git)
-- [Research Status](#research-status)
+- [Quickstart & CLI Reference](#quickstart--cli-reference)
+- [Git Tracking Policy](#git-tracking-policy)
+- [License](#license)
 
 ---
 
-## Morpho-V2 Architecture (Active Branch: `morpho-v2`)
+## Highlights & Verified Benchmarks
 
-Pure-RL locomotion, 3D LiDAR stair climbing, RGB-LiDAR sensor fusion, and natural-language navigation on **`anybotics_anymal_c`** using **MuJoCo MJX + JAX/Flax** for GPU training and a **hand-typed ROS 2 Jazzy C++ stack** (`libmujoco` + CPU ONNX Runtime + Ollama `qwen2.5:3b`) on an RTX 5060 (8 GB VRAM). See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for the full 20-day execution roadmap.
+| Benchmark / Milestone | Measured Result |
+|---|---|
+| **MJX GPU Physics Throughput** (`2,048` parallel envs) | `2,157,944` raw physics steps/sec (`137k` policy steps/s flat; `6,285` SPS inside full `125`-geom apartment) |
+| **Dynamic ONNX Model (`policy.onnx`)** | `291.9 KB`, Opset 17, dynamic joint (`J`) and node (`N = 1 + J`) axes |
+| **CPU ONNX Runtime Inference Latency** | `0.107 ms/step` (`9,336 Hz` on CPU — `0 MB` GPU VRAM) |
+| **Flax ↔ ONNX Numerical Parity (ANYmal-C, `J=12`)** | `1.48e-06` max absolute difference (`< 1e-5`) |
+| **Zero-Shot Morphology Parity (Hexapod, `J=18`)** | `2.36e-06` max absolute difference (`< 1e-5`, same weights, zero re-export) |
+| **Dual-Resolution 3D LiDAR `9×7` Heightscan Accuracy** | `0.004 m` (`4 mm`) mean error vs. ground truth on `14 cm` stairs (`0.05 m` fine grid) |
+| **Autonomous Two-Story Apartment Missions (`24 m × 16 m`)** | **3/3 routes pass with `0` falls**: Main→Backpack (`31.6 s`), Main→Loft Plant (`34.2 s`), North Mid-Landing→Chair (`35.8 s`) |
 
-### End-to-End System Architecture (Phase A + Phase B)
+---
+
+## System Architecture
+
+### End-to-End Pipeline (Training → ONNX → Live / ROS 2 C++)
 
 ```mermaid
 flowchart TD
-    subgraph PhaseA["Phase A: Pure-RL GPU Training (MuJoCo MJX + JAX/Flax)"]
-        MJCF["ANYmal-C MJCF (anymal_c_v2.xml) - Native position actuators @ 500 Hz, Torso Collision (group=3)"]
-        ARENA["Multi-Tile Box-Stair Arena + Spawn Curriculum\n4-16 cm Stairs | Noisy 9x7 2.5D Elevation Scan"]
-        PPO["Asymmetric PPO (2,048 Envs)\nWelford RMS | Truncation-Aware GAE"]
-        GNN["Metric HeteroGNN Actor (50 Hz)\nExport policy.onnx (Dynamic N, E Axes)"]
+    subgraph Train["Phase A: Pure-RL GPU Training (MuJoCo MJX + JAX/Flax)"]
+        MJCF["ANYmal-C MJCF (anymal_c_v2.xml)\n44.97 kg, kp=100 position actuators @ 500 Hz\nlidar_site + head_cam + base_collision"]
+        ARENA["Stair Quilt & Two-Story Apartment\n3x3 Quilt (18x18 m) & Apartment (24x16 m)\nNoisy 9x7 Scan + Crash & Stumble Shaping"]
+        PPO["Asymmetric PPO (2,048 Envs @ 50 Hz)\nCritic Welford RMS | Identity Actor RMS\nTruncation-Aware GAE"]
+        EXPORT["Pure onnx.helper Exporter (Opset 17)\nDynamic J & N Axes -> policy.onnx (291.9 KB)"]
 
         MJCF --> ARENA
         ARENA --> PPO
-        PPO --> GNN
+        PPO --> EXPORT
     end
 
-    subgraph PhaseB["Phase B: ROS 2 Jazzy C++ Stack (Zero Sim-to-Sim Gap)"]
-        SIM["mujoco_sim_cpp (libmujoco @ 500 Hz Physics Thread)\n3D LiDAR (mj_multiRay, +15 to -65 deg, geomgroup={1,0,0,0,0,0})\n15-20 Hz Separate GL Thread RGB Camera (head_cam)"]
-        ELEV["elevation_map_cpp\nRolling Ego-Centric 2.5D Grid (9x7)\nTraversability: <=18 cm Stairs vs >25 cm Walls"]
-        POLICY["rl_policy_cpp (CPU ONNX RT @ 50 Hz, 0 MB VRAM)\nmorpho_graph_cpp + Gravity/Joint History"]
-        YOLO["vision_yolo_node\nYOLOv8 2D Bounding Boxes"]
-        FUSION["lidar_cam_fusion_cpp\nProject 3D LiDAR -> RGB via Fixed base Extrinsic"]
-        LLM["llm_planner_node (Ollama qwen2.5:3b)\nTask State Machine"]
-        NAV["nav_controller_cpp\nTraversability-Aware Avoidance + Stair Alignment"]
+    subgraph Deploy["Phase B: Live CPU Demo & ROS 2 Jazzy C++ Stack"]
+        SIM["MuJoCo C / C++ Physics (500 Hz)\n16x120 3D LiDAR (+15 to -65 deg, group=0)\nOnboard head_cam RGB (Phase 4)"]
+        MAP["Dual-Res RollingElevationMap (10 Hz)\n105x105 @ 0.05 m (Actor 9x7 Scan)\n35x35 @ 0.15 m (BFS Traversability)"]
+        NAV["TraversabilityNavigator\n8-Connected Inflated Dijkstra\nPre-Stair Alignment & Centerline Climb"]
+        ORT["CPU ONNX Runtime @ 50 Hz\n0.107 ms/step, 0 MB VRAM\naction_filter_alpha = 0.6 EMA"]
 
-        SIM -->|"/joint_states, /odom, /imu"| POLICY
-        SIM -->|"/lidar/points (PointCloud2)"| ELEV
-        SIM -->|"/lidar/points (PointCloud2)"| FUSION
-        SIM -->|"/camera/image_raw, /camera_info"| YOLO
-        ELEV -->|"9x7 Local Heightmap"| POLICY
-        ELEV -->|"Traversability & 360 Clearances"| NAV
-        YOLO -->|"/detections_2d"| FUSION
-        FUSION -->|"/scene_objects (3D)"| LLM
-        LLM -->|"Goal Waypoint"| NAV
-        NAV -->|"/cmd_vel (Twist)"| POLICY
-        POLICY -->|"/joint_targets (50 Hz)"| SIM
+        SIM -->|"Proprioception + Joint State"| ORT
+        SIM -->|"3D LiDAR Ray Hits (group=0)"| MAP
+        MAP -->|"9x7 Scan (63-D)"| ORT
+        MAP -->|"FLAT / STAIR / OBSTACLE Grid"| NAV
+        NAV -->|"cmd_vel (vx*, vy*, wz*)"| ORT
+        ORT -->|"q_nom + 0.5 * action @ 50 Hz"| SIM
     end
 
-    GNN -->|"policy.onnx"| POLICY
+    EXPORT -->|"policy.onnx + policy_meta.json"| ORT
 ```
 
 ### Asymmetric Metric HeteroGNN Actor-Critic
 
 ```mermaid
 flowchart LR
-    subgraph Actor["Actor Network (Deployed to policy.onnx - Morphology-Agnostic)"]
-        OBS["actor_obs (129-D)\n3-Step History + cmd (vx*, vy*, wz*)\nNo base linear vel v_b"]
-        BASE_IN["Base Dynamic (21-D)\n3 x (g_b, w_b) + cmd"]
-        J_IN["Per-Joint Input (J x 21-D)\n3 x (q_off, q_dot, a_prev) + 12-D Metric URDF\n(anchor m, axis, q_nom, role, mass, torque)"]
-        ENC_B["base_encoder\nDense(64) + LayerNorm + ELU"]
-        ENC_J["Shared joint_encoder\nDense(64) + LayerNorm + ELU"]
-        GAT["3 x Edge-Conditioned GATv2 (4 Heads)\nSelf + Base-Hub + Tree (6-D Metric Edges)\nONNX-Clean Dense Masking"]
-        HEAD["Shared Action Head (64 -> 32 -> 1)\n+ Role log_std [HAA, HFE, KFE]"]
-        ACT["ctrl = q_nom + 0.5 * a (50 Hz)"]
+    subgraph Actor["Actor Network (Exported to policy.onnx - 72,700 Params)"]
+        H_BASE["h_base (21-D)\n3x [g_b(3), w_b*0.25(3)] + cmd(3)"]
+        H_TERR["h_terrain (63-D)\n9x7 Yaw-Aligned Heightscan"]
+        H_JOINTS["h_joints (J x 30-D)\n3x [q_off, q_dot*0.05, a_prev] (9-D)\n+ Metric URDF Static (12-D)\n+ Global Context (9-D)"]
 
-        OBS --> BASE_IN
-        OBS --> J_IN
-        BASE_IN --> ENC_B
-        J_IN --> ENC_J
-        ENC_B --> GAT
-        ENC_J --> GAT
-        GAT --> HEAD
+        ENC_B["base_encoder\nDense(21->64) -> ELU -> Dense(64->64) -> ELU"]
+        ENC_T["terrain_encoder\nDense(63->64) -> ELU -> Dense(64->64, 0-init)"]
+        ENC_J["Shared joint_encoder\nDense(30->64) -> ELU -> Dense(64->64) -> ELU"]
+
+        ROOT["Root Node (1 x 64) = b_emb + t_emb\nConcat Joint Nodes -> X (N x 64)"]
+        GAT["2 x EdgeGraphAttentionLayer\nPre-LN LayerNorm(eps=1e-6), 4 Heads (d=16)\n6-D Metric edge_bias + adj_mask + FFN"]
+        FNORM["final_norm (LayerNorm) + Slice Joints [1:]"]
+        HEAD["Shared action_head (64 -> 32 -> ELU -> 1)\n+ 3-Role role_log_std [HAA, HFE, KFE]"]
+        ACT["action_mean (J,) -> ctrl = q_nom + 0.5 * a"]
+
+        H_BASE --> ENC_B
+        H_TERR --> ENC_T
+        H_JOINTS --> ENC_J
+        ENC_B --> ROOT
+        ENC_T --> ROOT
+        ENC_J --> ROOT
+        ROOT --> GAT
+        GAT --> FNORM
+        FNORM --> HEAD
         HEAD --> ACT
     end
 
-    subgraph Critic["Privileged Critic (Training Only - Discarded at Export)"]
-        C_OBS["critic_obs (137-D)\nactor_obs + [v_b (3), z - 0.53 (1), 4x foot contacts]"]
+    subgraph Critic["Privileged Critic (Training Only - 166,401 Params)"]
+        C_OBS["critic_obs (263-D)\nactor_obs (192-D) + [v_b(3), z_rel-0.53(1), 4x contact(4)]\n+ Clean 63-D Ground-Truth Scan"]
         C_MLP["Critic MLP (256 -> 256 -> 128 -> 1)"]
-        VAL["Value Estimate V(s)"]
+        VAL["Scalar Value V(s)"]
 
         C_OBS --> C_MLP
         C_MLP --> VAL
     end
 ```
 
-### V1 vs. Morpho-V2 Engineering Upgrades
-
-| Component | V1 (PyBullet / Gazebo Archive) | Morpho-V2 (`morpho-v2`) |
-|---|---|---|
-| **Robot & Sim Stack** | PyBullet (train) → Gazebo (deploy) | Unified **MuJoCo MJX** (train) → **`libmujoco` C++** (deploy), zero sim-to-sim gap |
-| **Control Law** | Hardcoded 12-oscillator CPG + IMU PD overrides | **Pure RL** targeting native `<position>` actuators (`50 Hz` policy / `500 Hz` implicit PD) |
-| **Actor Observations** | Single-frame obs including linear velocity + `wy = 0` | **Option B Asymmetric Actor-Critic**: 3-step proprio history + omni `(vx*, vy*, wz*)` (no `v_b` in actor) |
-| **Graph Encoding** | Per-URDF z-scored features (`torch_geometric`) | **True metric physical units** + ONNX-clean dense-masked **JAX/Flax Edge-GATv2** + role-based `log_std` |
-| **Perception & Stairs** | Depth-only ROI (floor false positives) | Single downward-biased 3D LiDAR (`+15°` to `-65°`, `geomgroup`) + rolling 2.5D map + RGB-LiDAR fusion |
-| **Training Throughput** | 1 serial CPU env (`~12M` steps in hours) | **2,048 parallel GPU envs** (`145k–171k` policy SPS; `50M` steps in **~6 min** on RTX 5060) |
-| **ROS 2 & LLM Runtime** | Python ROS 2 nodes + `qwen2.5:7b` | Hand-typed **ROS 2 Jazzy C++** + CPU ONNX RT (`0 MB` VRAM) + **`qwen2.5:3b`** (~1.9 GB) |
-
-### Morpho-V2 Milestone Status
-
-| Phase / Day | Milestone | Status |
-|---|---|---|
-| **Day 1** | RTX 5060 (`sm_120`) JAX/MJX GPU setup + `anybotics_anymal_c` + `qwen2.5:3b` | ✅ Complete (`2.16M` physics steps/s) |
-| **Day 2** | Pure-RL Asymmetric MJX flat env (`anymal_c_v2.xml` w/ torso collision) | ✅ Complete (`137k` policy SPS, `0` standing falls) |
-| **Day 3a** | Asymmetric PPO + Flax MLP flat-ground sanity check (`50M` steps) | ✅ Complete (**6.60 min**, `rew=0.0346`, `trk_v=0.897`, `term/1k=0.00–0.04`; 5 modes verified in viewer) |
-| **Day 3b** | Metric HeteroGNN Actor-Critic + zero-shot `12→18 DOF` test | 🚧 Implemented (`robot_graph.py`, `networks.py`, `test_gnn.py`) — ready for verification & `50M` training |
-| **Day 4** | Domain randomization & push recovery | ⏳ Planned |
-| **Days 5–8** | Multi-tile box-stair curriculum + noisy `9x7` heightscan + `demo_apartment.xml` + `policy.onnx` | ⏳ Planned |
-| **Days 9–20** | Hand-typed ROS 2 Jazzy C++ stack + 3D LiDAR/RGB fusion + `qwen2.5:3b` nav | ⏳ Planned |
-
----
-
-> **Note:** Everything below documents the **published V1 baseline** (`PyBullet` / `Gazebo`, preserved intact on `main` and in `morpho_gnn_robot/`).
-
-## Key Result
-
-| Experiment | Method | Reward | Survival |
-|---|---|---|---|
-| Quadruped in-distribution | GNN (31,582 params) | 2,409 ± 575 | 1,000 steps (100%) |
-| Quadruped in-distribution | MLP (210,457 params) | 4,237 ± 343 | 1,000 steps (100%) |
-| Hexapod zero-shot (18 DOF) | **GNN — same weights** | 106 ± 25 | ~47 steps |
-| Hexapod zero-shot (18 DOF) | MLP | ❌ RuntimeError | 0 steps |
-| Hexapod fine-tuned (500K steps) | GNN | **416 ± 114** | **193 steps (+3.8×)** |
-| Aliengo/Go1 zero-shot (12 DOF) | GNN | 112–526 | 60–184 steps |
-| Aliengo/Go1 zero-shot (12 DOF) | MLP | ❌ RuntimeError | 0 steps |
-| Terrain 5° slope (zero-shot) | GNN | 2,440 ± 780 | **95% success** |
-| Terrain 10° slope (zero-shot) | GNN | 187 ± 33 | 0% success |
-
-> **Both GNN and MLP use identical per-step reward clipped to [−5, 5].** MLP's higher reward reflects 6.7× more parameters (85% vs 50% of theoretical maximum) — not a different reward function. The GNN trades peak in-distribution reward for zero-shot generalization.
-
-The MLP cannot load on *any* morphology other than the training one (fixed input dimension). The GNN runs on every morphology in the HAA/HFE/KFE vocabulary without code change.
-
----
-
-## Architecture Overview
-
-```
-Natural Language Command
-        │
-        ▼
-┌─────────────────────┐
-│   LLM Planner       │  Llama 3.1 8B / Qwen 2.5 7B (via Ollama)
-│  (llm_planner_node) │  Outputs JSON: { skill, target, params }
-└─────────┬───────────┘
-          │ /llm_action  (ROS2 topic)
-          ▼
-┌─────────────────────┐
-│  Skill Translator   │  Maps skill + scene graph → goal_pose
-│ (skill_translator)  │
-└─────────┬───────────┘
-          │ /goal_pose
-          ▼
-┌──────────────────────────────────────────┐
-│         GNN Policy Node                  │
-│  • Parses URDF → kinematic graph         │
-│  • Builds per-step PyG Data object       │
-│  • Runs SlimHeteroGNNActorCritic @ 200Hz │
-│  • Publishes joint position commands     │
-└──────────────────────────────────────────┘
-          │ /model/robot/joint/{name}/cmd_pos
-          ▼
-┌─────────────────────┐
-│  Robot Sim / HW     │  PyBullet (training) | Gazebo + ROS2 (deployment)
-└─────────────────────┘
-```
-
 ---
 
 ## How It Works
 
-### 1. URDF → Graph Conversion
+### 1. Metric Kinematic Graph (`robot_graph.py`)
 
-**File:** `morpho_gnn_robot/core/urdf_to_graph.py`
+[robot_graph.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/rl/robot_graph.py) builds a hashable `StaticGraphSpec` directly from a MuJoCo `MjModel` using **true physical units** (meters, radians, kg/10, N·m/100) with **no per-URDF z-scoring**, ensuring identical physical signals generalize across different legged robots:
 
-The `URDFGraphBuilder` parses the robot's URDF file and constructs a `torch_geometric.data.Data` graph:
+- **Nodes (`N = 1 + J`)**: Node `0` represents the base/torso (plus local terrain context), and nodes `1..J` represent all controllable joints (`J = 12` for ANYmal-C, `J = 18` for `make_synthetic_hexapod_graph()`).
+- **Per-joint static features (`J × 12`)**: joint anchor offset in body frame (`3-D`), joint axis unit vector (`3-D`), nominal angle `q_nom`, role encoding (`HAA`, `HFE`, `KFE`), distal body mass (`kg/10`), and actuator torque/gain scale.
+- **Adjacency (`adj_mask`, `N × N`) & Edge features (`edge_attr`, `N × N × 6`)**: sparse parent–child kinematic links, root–hip hub connections, and self-loops carrying relative 3D spatial offsets and topological edge descriptors.
 
-- **Nodes:** One node per controllable joint + one global **body node**
-  - Quadruped: 13 nodes (1 body + 12 joints)
-  - Hexapod: 19 nodes (1 body + 18 joints)
-- **Edges:** Bidirectional kinematic edges between parent–child joints, plus body↔root-joint edges. Edge features encode the 3D joint origin offset + a direction flag.
-- **Node roles (heterogeneous):** Each node is typed by its functional role:
-  - `0` = body (global state aggregator)
-  - `1` = HAA (hip abduction/adduction)
-  - `2` = HFE (hip flexion/extension)
-  - `3` = KFE (knee flexion/extension)
-  - `4` = generic
-- **Node features (28-dim):** 11 static URDF features (joint type one-hot, axis, limits) + 17 runtime features (joint pos, joint vel, body quat, gravity vector, linear vel, angular vel, command)
+### 2. Pure-RL Asymmetric MJX Environment (`env_anymal.py`)
 
-Because the graph topology is read directly from the URDF at runtime, the same code handles any robot with any number of joints — no hardcoding.
+[env_anymal.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/rl/env_anymal.py) replaces oscillator/CPG scaffolding with **pure RL** targeting native MuJoCo `<position>` actuators (`kp = 100` in [anymal_c_v2.xml](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/assets/anybotics_anymal_c/anymal_c_v2.xml)):
 
-**Quadruped node role sequence:** `[body, HAA, HFE, KFE] × 4 legs`
-**Hexapod node role sequence:** `[body, HAA, HFE, KFE] × 6 legs`
+- **Rates & smoothing**: `500 Hz` MJX physics (`dt = 0.002 s`), `decimation = 10` (`50 Hz` policy), `action_clip = 2.5`, 1st-order EMA low-pass filter (`action_filter_alpha = 0.6`), `ctrl = q_nom + 0.5 * filtered_action`.
+- **Asymmetric Option-B observability**: The **Actor** receives only deployable sensors (no `lin_vel_b`, using a 3-frame proprioceptive history + velocity command + noisy `9×7` elevation scan). The **Critic** receives privileged `lin_vel_b`, `base_height_rel - 0.53`, 4 foot contact flags, and the noiseless heightscan.
+- **Domain randomization & disturbances**: Per-episode randomization of ground/foot friction `[0.4, 1.4]`, link mass & inertia `[0.85, 1.15]`, actuator `kp` `[0.85, 1.15]`, sensor noise (`obs_noise_scale = 1.0`), LiDAR drift/jitter/dropout (`z_bias ±0.03 m`, `xy_jitter ±0.03 m`, `8%` dropout), and periodic XY/yaw velocity shoves (`±0.6 m/s`, `±0.3 rad/s`).
+- **Crash & fall termination**:
+  - **Fall / tilt**: `base_height_rel < min_base_height` or `g_b[2] > -0.5` (`> 60°` tilt).
+  - **3D Obstacle/wall crash (`terminate_on_crash = True`)**: `_check_blocker_crash()` projects 5 torso bumper probes (`center`, `±0.34 m X`, `±0.20 m Y` with `0.08 m` margin) and all 4 foot spheres (`0.04 m` margin) against all `wall_*`, `obs_*`, and `obj_*` 3D AABBs.
+
+### 3. Box-Stair Quilt & Two-Story Apartment (`terrain_arena.py`)
+
+[terrain_arena.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/rl/terrain_arena.py) provides fast vectorized JAX height/footprint queries shared across two terrains:
+
+1. **Connected `3×3` Stair Quilt (`scene_stairs_v2.xml`)** — `18 m × 18 m` walled arena with 7 spawn curriculum levels (`0–16 cm` upright pyramids and `12–16 cm` inverted craters).
+2. **Large Two-Story Apartment (`demo_apartment.xml`)** — `24 m × 16 m` (`x ∈ [-10, 14], y ∈ [-8, 8]`, `125` geoms, `33` blockers) with every structural geom in `group="0"` and **6 distinct stair types** spread across both floors:
+   - **Type A**: 4-tier concentric stepped pyramid (`(-4.0, 4.4)`, `12 cm` steps)
+   - **Type B**: 3-step inverted pyramid pit (`(-7.0, -4.6)`, `0.36 → 0.00 m`)
+   - **Type C**: Up-and-down overpass bridge (`y = -5.4, x ∈ [-2.0, 2.2]`, `0.56 m` deck)
+   - **Type D**: Main wide 8-step `14 cm` staircase (`x ∈ [4.0, 6.4], y ∈ [-1.4, 1.4]`, rising `0 → 1.12 m`)
+   - **Type E**: North mid-landing 8-step staircase (`x ∈ [3.4, 6.4], y ∈ [4.4, 6.6]`, 4 steps → landing → 4 steps)
+   - **Type F**: Upstairs elevated loft steps (`x ∈ [10.4, 13.8], y ∈ [-7.4, -3.2]`, `1.12 → 1.48 m`)
+   - **Dynamic spawn parser (`build_arena_from_mj_model`)**: Precomputes `2,235` obstacle-free spawn cells (with 9-point `0.45 m` footprint leveling checks) and stratifies each episode reset (`35%` on/approaching the `106` 8-step staircase cells with stair-aligned `±35°` headings, `35%` across all `1,092` stair-zone cells, `30%` on open floors/corridors).
+
+### 4. Asymmetric PPO & TensorBoard Logging (`ppo.py`, `tb_logger.py`)
+
+- [ppo.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/rl/ppo.py): Pure-JAX vectorized rollout (`2,048` envs × `24` steps = `49,152` transitions/update), truncation-aware GAE (bootstrapping time-limit truncations with `terminal_critic_obs` while masking true falls/crashes), zero-loss Phase 1 → Phase 2 checkpoint weight transfer (`transfer_flat_params_to_terrain` zero-initializes `terrain_encoder`'s output layer so flat walking starts undisturbed), and a `fall_per_1k < 5.0` safety gate for `best.pkl`.
+- [tb_logger.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/rl/tb_logger.py): Logs per-component rewards (`01_reward/*`), pose/Euler/gravity (`02_base_pose/*`), velocity tracking errors (`03_velocity/*`), per-joint & role-grouped angles/torques/actions (`04_*`), per-leg air-time/clearance/slip/stumble rate (`05_feet_gait/*`), and PPO/termination/crash diagnostics (`06_ppo/*`).
+
+### 5. Pure-ONNX Dynamic-Graph Exporter (`export_onnx.py`)
+
+[export_onnx.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/scripts/export_onnx.py) constructs an **Opset 17** computational graph directly with `onnx.helper` (zero PyTorch or external converter dependency):
+
+- **Inputs**: `h_base [21]`, `h_terrain [63]`, `h_joints ["J", 30]`, `adj_mask ["N", "N"]`, `edge_attr ["N", "N", 6]`
+- **Output**: `action_mean ["J"]`
+- Saves `morpho_v2/exported/policy.onnx` and `morpho_v2/exported/policy_meta.json`, then asserts `< 1e-5` parity against Flax `act_for_graph` across both ANYmal-C (`J=12`) and the synthetic Hexapod (`J=18`) before benchmarking 500 CPU ORT calls.
+
+### 6. Live 3D LiDAR Mapping & Navigation (`demo_stairs_avoidance.py`)
+
+[demo_stairs_avoidance.py](file:///wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/morpho_v2/scripts/demo_stairs_avoidance.py) runs the full closed-loop deployment pipeline on CPU `onnxruntime`:
+
+- **10 Hz Simulated 3D LiDAR**: `16 × 120 = 1,920` rays (`+15°` to `-65°` vertical FOV, `360°` azimuth) via `mujoco.mj_multiRay` with `geomgroup = [1, 0, 0, 0, 0, 0]`, completely ignoring ANYmal-C's own body and legs.
+- **Dual-resolution `RollingElevationMap`**:
+  - Accumulates sweep maxima on a rolling **`105 × 105` `0.05 m` (`5 cm`) fine grid** (6 cells per `30 cm` tread) so `extract_heightscan_63()` samples crisp step edges (`4 mm` mean error vs. ground truth).
+  - Block-max downsamples (`3 × 3`) to a **`35 × 35` `0.15 m` coarse grid** and runs flood-fill reachability BFS (`|Δz_step| ≤ 0.22 m`) from the robot's current support height to classify cells into `FLAT (0)`, `STAIR (1)`, and unreachable high `OBSTACLE (2)`.
+- **`TraversabilityNavigator`**:
+  - Runs 8-connected Dijkstra over the obstacle-inflated (`0.30 m` hard, `0.45 m` soft) `35 × 35` cost grid with `CELL_STAIR` cost `3.0`, preferring open corridors over diagonal stair shortcuts while ascending stairs whenever needed.
+  - Executes pre-stair heading alignment before stepping onto `main_stair` or `north_stair`, followed by steady `0.65 m/s` centerline climbing with gentle lateral/yaw hold.
+- **MuJoCo Viewer Overlays**: **RED** = obstacles, **ORANGE** = detected stair risers, **GREEN** = active upstairs goal beacon, **YELLOW** = Dijkstra steering vector.
 
 ---
 
-### 2. GNN Actor-Critic (SlimHeteroGNNActorCritic)
+## Observation, Action & Reward Specification
 
-**File:** `morpho_gnn_robot/core/gnn_actor_critic.py`
+### Observation & Action Dimensions (ANYmal-C, `enable_terrain=True`)
 
-**Total parameters: 31,582** (85% fewer than the MLP baseline's 210,457).
+| Stream | Dim | Contents |
+|---|---|---|
+| **Proprioceptive Frame (×3 history)** | `42 × 3 = 126` | Body gravity `g_b (3)`, angular vel `ω_b * 0.25 (3)`, `q - q_nom (12)`, `q_dot * 0.05 (12)`, `last_action (12)` |
+| **Velocity Command** | `3` | `[vx*, vy*, wz*]` (omni-directional + turning + stand commands) |
+| **Elevation Heightscan** | `63` | Yaw-aligned `9×7` grid (`x ∈ [-0.45, +0.75] m`, `y ∈ [-0.45, +0.45] m`, `0.15 m` spacing): `clip((base_z - z_terrain) - 0.53, -1, 1)` |
+| **Total Actor Input** | **`192`** | Routed to GNN nodes (`21-D` base, `63-D` terrain, `J × 30-D` joints) |
+| **Critic Privileged Extras** | `+71` | `lin_vel_b (3)`, `base_height_rel - 0.53 (1)`, `foot_contact (4)`, noiseless `63-D` heightscan → **`263-D` total Critic input** |
+| **Action Output (`50 Hz`)** | **`12`** | Clipped `[-2.5, 2.5]`, EMA smoothed (`α = 0.6`), `ctrl = q_nom + 0.5 * action` |
 
-```
-Architecture
-────────────────────────────────────────────
-type_proj   (5 role-specific Linear layers)   5 × (28→48)   = 7,200 params
-conv1       GATv2Conv(48→48, heads=2, edge_dim=4)            = 19,680 params
-norm1       LayerNorm(96)                                     =    192 params
-conv2       GATv2Conv(96→48, heads=1, edge_dim=4)            =  1,296 params
-norm2       LayerNorm(48)                                     =     96 params
-actor_head  Linear(48→32) → Tanh → Linear(32→1)             =  1,569 params
-log_std     learnable (one per joint, initialized at -1.6)   =     12 params  (quadruped)
-critic_head Linear(96→32) → ELU  → Linear(32→1)             =  1,569 params  (dual-stream)
-────────────────────────────────────────────
-TOTAL                                                         ≈ 31,582
-```
+### Key Stair & Locomotion Reward Shaping (`train_stairs.py`)
 
-> **Node features are 28-dim:** 11 static URDF features + 17 runtime features (joint pos, vel, body lin/ang vel, quat, gravity, command). Body angular velocity was added to the static embedding in the final architecture revision.
-
-**Actor:** Per-joint embeddings from the final GATv2 layer are fed individually through `actor_head` (shared weights) → one scalar action per joint. This is what enables transfer — the head sees a 48-dim embedding, not a flat fixed-size vector.
-
-**Critic:** Global mean pool over all node embeddings → `critic_head` → scalar value estimate.
-
-**Why GATv2?** Graph Attention Networks v2 compute dynamic, input-dependent attention weights on edges, allowing the policy to learn which neighboring joints matter more depending on the current robot state.
+| Term | Weight | Purpose |
+|---|---|---|
+| Linear / angular velocity tracking | `+3.5` / `+1.2` | `exp(-err² / 0.25)` command following |
+| Directional alignment & anti-drift | `+2.0` / `-2.5` | Rewards progress strictly along `cmd_dir`; penalizes orthogonal `X ↔ Y` drift |
+| Per-leg air-time & clearance (`0.23 m` target) | `+1.5` / `+1.8` per leg | Asynchronous leg stepping (symmetric trot penalty disabled on stairs) + `6 cm` extra toe clearance above `14 cm` risers |
+| Foot-stumble penalty (`w_stumble`) | `-0.8` | Penalizes foot-sphere contacts with vertical riser faces (`|nz| < 0.5`, `dist < 0.005`) |
+| Position-stuck penalty (`stuck_dist_thresh = 0.35 m`) | `-3.0` | Prevents low-speed stalling or bouncing at stair risers |
+| Roll / slope-scaled pitch & height | `-1.5` (`pitch_orient_scale = 0.30`), `-8.0` | Keeps roll flat while allowing natural `~25°` torso pitch when climbing stairs |
+| Smoothness (`action_rate`, `smooth2`, `dof_acc/vel`) | `-0.05`, `-0.02`, `-4e-7`, `-5e-4` | Clean joint trajectories compatible with real actuator bandwidth |
 
 ---
 
-### 3. PyBullet Training Environment
+## Key Engineering Lessons Resolved
 
-**File:** `morpho_gnn_robot/core/robot_env_bullet.py`
+1. **IEEE-754 Float32 Stair Seam Cracks**: Side-by-side `0.30 m` stair boxes at `x = 4.60` evaluated `|4.60 - 4.45| = 0.15000010 > 0.15`, creating phantom `-31 cm` pits between consecutive steps. Adding `+ 1.0e-4` (`0.1 mm`) box tolerance in `query_terrain_height` completely eliminated heightscan cracks.
+2. **LiDAR Grid Resolution vs. Tread Width**: `0.15 m` grid cells (`50%` of a `30 cm` tread) smeared vertical risers onto adjacent treads (`0.136 m` scan error). Upgrading `RollingElevationMap` to a `0.05 m` (`5 cm`) fine accumulation grid cut stair scan error to **`0.004 m`**.
+3. **Stumble Penalty vs. Forward Drive**: Over-penalizing riser touches (`w_stumble = -3.0`) caused cautious `0.15 m/s` tiptoeing. Pairing a gentler `-0.8` stumble signal with `w_track_lin_vel = 3.5`, `stuck_dist_thresh = 0.35 m`, and `35%` 8-step stair spawning cut full 8-step climb time from `21.3 s` down to **`~7.1 s`**.
+4. **Corridor vs. Stair Routing**: Setting `CELL_STAIR` Dijkstra cost too low (`1.15`) made the planner cut diagonally across decorative pyramids; raising it to `3.0` with pre-stair yaw alignment routes cleanly along flat hallways before climbing staircases squarely.
 
-A `gymnasium.Env` wrapping PyBullet physics:
+---
 
-| Property | Value |
+## Project Roadmap & Status
+
+Full 20-day roadmap is tracked in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md).
+
+| Phase | Scope | Status |
+|---|---|---|
+| **Phase 1 (Days 1–4)** | RTX 5060 MJX setup, Asymmetric Option-B Flat Env, Metric HeteroGNN, DR, Push Recovery, EMA Action Filter | ✅ Complete |
+| **Phase 2 (Days 5–8)** | 3×3 Stair Quilt + Two-Story Apartment, Stratified Stair/Crash/Stumble Training, Dynamic Opset 17 ONNX Export, Live `0.05 m` LiDAR Avoidance Demo | ✅ Complete |
+| **Phase 3 (Days 9–14)** | Hand-Typed ROS 2 Jazzy C++ Stack (`morpho_graph_cpp`, `mujoco_sim_cpp` @ 500 Hz + 10 Hz `mj_multiRay`, `elevation_map_cpp`, `rl_policy_cpp` CPU ORT, Teleop Stair Climbing) | ⏳ Next (Day 9) |
+| **Phase 4 (Days 15–20)** | Onboard `head_cam` GL Thread, YOLOv8 + LiDAR 3D Projection Fusion, `nav_controller_cpp`, Ollama `qwen2.5:3b` Autonomous Goal Navigation | ⏳ Planned |
+
+---
+
+## Hardware & Software Environment
+
+| Component | Version / Spec |
 |---|---|
-| Physics timestep | 1/400 s |
-| Control frequency | 200 Hz (2 physics steps per action) |
-| Action space | `[-1, 1]^N` (N = number of joints) |
-| Observation space | `R^(2N + 15)` |
-| Joint control | PD position control: Kp=150, Kd=5 |
-| Action scale | 0.6 rad around nominal pose |
-| Action smoothing | α=0.8 exponential moving average |
-
-**Termination conditions:**
-- Base height < 0.25 m (fall) — synced with MLP baseline
-- |roll| or |pitch| > 0.8 rad (tilt)
-- Non-foot link contact with ground
-
-**Fall penalty:** 250.0 (synced with MLP baseline — strong signal to avoid falls rather than tolerate them)
-
-**Command-conditioned training:** Training is locked to **forward-walking only** to break the crouching local optimum:
-- Move forward: `[vx ~ U(0.5, 1.0), wy=0]` — always, every episode
-
-The command vector is broadcast to all joint nodes and the body node in the graph. This means `wy` is **always 0.0** during training — an important constraint to respect at deployment time.
-
-**Domain randomization:** Gaussian observation noise (σ=0.01 pos, σ=0.02 vel), random initial orientation perturbation (±0.05 rad).
-
----
-
-### 4. PPO Training Pipeline
-
-**File:** `morpho_gnn_robot/Training_GNN/train_gnn_ppo.py`
-
-Standard CleanRL-style PPO with graph-batched rollouts via `torch_geometric.data.Batch`.
-
-| Hyperparameter | Value |
-|---|---|
-| Total timesteps | 12,000,000 |
-| Rollout steps per update | 4,096 |
-| Minibatch size | 1,024 (4 minibatches) |
-| Update epochs | 6 |
-| Discount γ | 0.99 |
-| GAE λ | 0.95 |
-| PPO clip ε | 0.15 |
-| Entropy coef | 0.005 (fixed) |
-| Value loss coef | 0.5 |
-| Clip value loss | True |
-| Max grad norm | 0.5 |
-| Target KL (early stop) | 0.015 |
-| Learning rate (GNN trunk) | 6.8e-4 |
-| Learning rate (actor head) | 4.5e-4 |
-| Learning rate (critic head) | 4.5e-4 |
-| LR schedule | Linear decay to 0 |
-| Hidden dim | 48 |
-
-**Separate parameter groups:** GNN layers, actor head, and critic head each have their own Adam optimizer group, allowing independent LR scheduling.
-
-**Running observation normalization:** Online mean/variance normalization (Welford-style) over the first 30 dimensions is saved into every checkpoint for consistent inference.
-
-**Checkpoint format:**
-```python
-{
-    'global_step': int,
-    'agent': state_dict,
-    'optimizer': optimizer_state_dict,
-    'episode_rewards': List[float],
-    'obs_norm_mean': np.ndarray,
-    'obs_norm_var': np.ndarray,
-    'obs_norm_count': float,
-}
-```
-
-Optional W&B logging with `--track 1`.
-
----
-
-### 5. Zero-Shot Morphology Transfer
-
-**File:** `morpho_gnn_robot/Training_GNN/test_morphology_transfer.py`
-
-The transfer procedure loads a quadruped-trained checkpoint onto an 18-joint hexapod model:
-
-1. **Graph rebuild:** `URDFGraphBuilder` parses `hexapod_anymal.urdf` → 19-node graph (1 body + 18 joints)
-2. **Weight reuse:** All GNN layers (`type_proj`, `conv1`, `conv2`) and the shared `actor_head` / `critic_head` load directly — their shapes are independent of the number of joints.
-3. **`log_std` expansion:** The only morphology-dependent parameter. The 12-dim quadruped `log_std` is expanded to 18-dim by replicating the mean value for the 6 new joints.
-4. **Observation normalization adaptation:** The 30-dim running norm statistics from quadruped training are remapped to the 42-dim hexapod observation by duplicating leg-group statistics for the new middle legs.
-
-The hexapod URDF is generated programmatically from the quadruped URDF:
-
-**File:** `morpho_gnn_robot/Training_GNN/generate_hexapod.py`
-
-Clones the `LF_*` and `RF_*` leg kinematic chains, renames them `LM_*` / `RM_*`, and offsets their hip origins by -0.277 m along X to create a physically valid 6-legged body.
-
----
-
-### 6. LLM Planning Layer
-
-**File (standalone):** `morpho_gnn_robot/Training_GNN/run_llm_policy.py`
-
-A single-process runner that:
-1. Accepts a natural language instruction (`--instruction "move forward"`)
-2. Maps the instruction to a velocity command `[vx, wy]`
-3. Runs the GNN policy in PyBullet GUI with that command override
-
-**File (ROS2):** `morpho_gnn_robot/morpho_ros2_ws/src/morpho_robot/morpho_robot/llm_planner_node.py`
-
-A ROS2 node (`llm_planner_node`) with a **two-tier planning architecture**:
-- **Fast reactive path (0.5 s interval):** Pure rule-based `reactive_fallback()` using depth sensor readings. Selects `trot`, `turn_left`, or `turn_right` based on front/side distances. Includes a `SIDE_WALL_MIN=1.5m` guard to prevent turning into a close side wall (which causes roll instability).
-- **Slow LLM path (5.0 s interval):** Calls Ollama (Qwen 2.5 7B default) and publishes structured JSON plan to `/llm_action`: `{ skill, target, params }`. Falls back gracefully to reactive mode when Ollama is unavailable.
-
-**File:** `morpho_gnn_robot/morpho_ros2_ws/src/morpho_robot/morpho_robot/vision_node.py`
-
-YOLOv8 + depth camera perception node:
-- Publishes scene graph JSON to `/scene_graph` with detected objects and obstacle distances
-- **Ground-filtered depth ROI:** Only reads the top 5%–40% of image rows — floor pixels only appear in lower rows. Using the lower 55% caused the floor to be detected as the closest obstacle, triggering constant turn commands.
-- **Front distance filtering:** The centre pixel is checked against `MIN_OBSTACLE_DIST=2.0m` before use. If the centre ray hits the floor or a leg, a small horizontal band is scanned for a real obstacle reading.
-- **Robust closest-obstacle:** 5th-percentile of the middle-column ROI (not raw minimum) rejects isolated floor/leg pixels.
-
-**File:** `morpho_gnn_robot/morpho_ros2_ws/src/morpho_robot/morpho_robot/skill_translator_node.py`
-
-The `skill_translator_node` bridges high-level plans to navigation goals:
-- Parses the LLM JSON action
-- Resolves the `target` against the scene graph (object label + distance + bearing)
-- Converts to a `geometry_msgs/PoseStamped` on `/goal_pose`
-
----
-
-### 7. ROS2 / Gazebo Deployment Stack
-
-Two policy nodes are available, selected via the `policy_type` launch argument:
-
-**`MLP_policy_node.py`** *(currently deployed — stable locomotion confirmed)*
-- Runs the MLP baseline policy (`mlp_ppo_10223616.pt`) at **200 Hz**
-- Differential steering via `steer_bias` (±0.08) applied to left/right leg action scaling
-- Telemetry: pitch, roll (corrected formula: `arctan2(y, -z)`), and L/R action magnitude
-- Roll warning threshold: 15°
-
-**`gnn_policy_node.py`** *(active — stable forward locomotion confirmed in Gazebo)*
-- Runs `SlimHeteroGNNActorCritic` at **200 Hz**
-- Subscribes to `/joint_states` and `/odom`
-- Converts world-frame velocities to body-frame using quaternion rotation
-- 400-tick linear ramp-up on startup to avoid joint impulses
-- **In-distribution command clamping:** `vx` clamped to `[0.5, 1.0]` (training range); `wy` clamped to `±0.3` (GNN was trained with `wy=0` only, so large values are OOD)
-- **Yaw-rate PI controller:** Post-action HAA (hip abductor) joint correction — `KP=0.35`, `KI=0.02`, `LPF=0.90`. Offsets left/right HAA joints to counteract circular drift without modifying the GNN's input command distribution
-
-**Common infrastructure:**
-- `parameter_bridge` (gz-ros2): bridges Gazebo topics ↔ ROS2
-- `warehouse_world.sdf`: Gazebo world (robot spawned separately via `spawn_entity` — no embedded URDF include to prevent ghost-model conflicts)
-- Publishes per-joint `Float64` commands on `/model/robot/joint/{name}/cmd_pos`
-
----
-
-## MLP Baseline & Why It Fails
-
-**Files:** `morpho_gnn_robot/Training_MLP/`
-
-A standard MLP (256-256 hidden dims, ~200K parameters) is trained on the same quadruped environment with the same PPO hyperparameters. When transfer to the hexapod is attempted:
-
-```
-❌ TRANSFER FAILED!
-size mismatch for trunk.0.weight: copying a param with shape
-torch.Size([256, 37]) from checkpoint, the shape in current
-model is torch.Size([256, 49]).
-```
-
-**Root cause:** The MLP's first layer fuses all 37 observation dims into a fixed-width hidden layer. The hexapod produces 49 observations (12 more joint signals). There is no structural concept of "joints" or "edges" — just a hardcoded flat array. Morphology transfer requires deleting all weights and retraining from scratch.
-
-The GNN has no such constraint: joint embeddings are computed per-node through shared message-passing operations. Adding 6 more joint nodes to the graph is transparent to the learned weights.
+| **GPU** | NVIDIA GeForce RTX 5060 Laptop (8 GB VRAM, Blackwell `sm_120`) |
+| **OS & Python** | Ubuntu 24.04 · Python `3.12.3` (`.venv`) |
+| **Physics & ML** | MuJoCo `4.1.0` + MJX · JAX `0.12.1` + Flax + Optax |
+| **ONNX Deployment** | `onnx 1.23.2` · `onnxruntime 1.32.0` (CPU Execution Provider) |
+| **ROS 2 & LLM Stack** | ROS 2 Jazzy · Ollama `qwen2.5:3b` (`~1.9 GB`) |
 
 ---
 
 ## Repository Structure
 
-```
-.
-├── morpho_gnn_robot/
-│   │
-│   ├── core/                            # ★ Single source of truth for shared modules
-│   │   ├── __init__.py
-│   │   ├── gnn_actor_critic.py          # SlimHeteroGNNActorCritic (31,582 params)
-│   │   ├── mlp_actor_critic.py          # MLP baseline policy (210,457 params)
-│   │   ├── urdf_to_graph.py             # URDF → PyTorch Geometric graph
-│   │   └── robot_env_bullet.py          # PyBullet Gym env (stderr suppressor included)
-│   │
-│   ├── URDFs/                           # ★ Single canonical URDF location
-│   │   ├── anymal.urdf                  # Full ANYmal URDF
-│   │   ├── anymal_stripped.urdf         # Collision-only quadruped URDF (training)
-│   │   ├── hexapod_anymal.urdf          # Generated 18-DOF hexapod URDF
-│   │   ├── aliengo.urdf                 # Unitree Aliengo URDF
-│   │   ├── aliengo_stripped.urdf        # Collision-only Aliengo (eval)
-│   │   ├── go1.urdf                     # Unitree Go1 URDF
-│   │   ├── go1_stripped.urdf            # Collision-only Go1 (eval)
-│   │   └── solo.srdf
-│   │
-│   ├── Training_GNN/               # GNN RL training & evaluation scripts
-│   │   ├── train_gnn_ppo.py             # PPO training loop (12M steps, 5 seeds)
-│   │   ├── finetune_transfer.py         # Staged fine-tuning on target morphologies
-│   │   ├── eval_comprehensive.py        # Zero-shot vs fine-tuned benchmark
-│   │   ├── eval_third_party_transfer.py # Unitree zero-shot evaluation
-│   │   ├── evaluate_policies.py         # General policy evaluation script
-│   │   ├── run_llm_policy.py            # LLM command → GNN policy (standalone PyBullet)
-│   │   ├── test_morphology_transfer.py  # Zero-shot quad→hex transfer demo
-│   │   ├── generate_hexapod.py          # Procedural 18-DOF hexapod URDF generator
-│   │   ├── record_video.py              # Supplementary video recorder (4 scenes)
-│   │   └── eval_results*.json           # Benchmark result files
-│   │
-│   ├── Training_MLP/                    # MLP baseline (demonstrates transfer failure)
-│   │   ├── train_mlp_ppo.py             # MLP PPO training (12M steps, 5 seeds)
-│   │   └── test_mlp_transfer_failure.py
-│   │
-│   ├── best_model/                      # Top checkpoints from 5-seed sweep
-│   │   ├── gnn_ppo_*.pt                 # Best GNN checkpoints per seed
-│   │   └── mlp_ppo_*.pt
-│   │
-│   ├── morpho_ros2_ws/                  # ROS2 Jazzy / Gazebo Harmonic workspace
-│   │   └── src/morpho_robot/
-│   │       ├── morpho_robot/            # Python package (ROS2 nodes)
-│   │       │   ├── gnn_policy_node.py       # 200Hz GNN inference loop
-│   │       │   ├── MLP_policy_node.py       # 200Hz MLP inference loop
-│   │       │   ├── llm_planner_node.py      # Ollama LLM → /llm_action
-│   │       │   ├── skill_translator_node.py # Plan → /goal_pose
-│   │       │   └── vision_node.py           # YOLOv8 + depth perception
-│   │       ├── urdf/                        # ROS2 colcon URDF copies (required by package)
-│   │       │   ├── anymal.urdf
-│   │       │   └── anymal_stripped.urdf
-│   │       ├── launch/morpho_robot.launch.py
-│   │       ├── config/bridge.yaml
-│   │       ├── worlds/warehouse_world.sdf
-│   │       └── package.xml / setup.py
-│   │
-│   └── plots/                           # Publication-ready result figures
-│       ├── zero_shot_transfer_barplot.png/.pdf
-│       └── zero_shot_transfer_boxplot.png/.pdf
-│
-├── GNN_Fine-tuning_output/              # Fine-tuning checkpoints & learning curves
-│   ├── Hexapod/
-│   │   ├── finetuned_hexapod_final.pt   # ★ 500K steps → reward 110→416 (+3.8×)
-│   │   ├── finetuned_hexapod_*.pt       # Intermediate checkpoints
-│   │   └── curve_hexapod.json           # Learning curve data
-│   ├── aliengo/
-│   │   ├── finetuned_aliengo_final.pt
-│   │   └── curve_aliengo.json
-│   └── go1/
-│       ├── finetuned_go1_final.pt
-│       └── curve_go1.json
-│
-├── kaggle_gnn_finetune/                 # Kaggle fine-tuning notebooks
-│   └── (Jupyter notebooks for hexapod / Aliengo / Go1 fine-tuning on Kaggle GPU)
-│
-├── training_with_different_seed_notebooks/  # 5-seed training notebooks + timing data
-│   ├── README.md                        # Seed → checkpoint → reward mapping
-│   ├── gnn-training-seed-{0..4}-part-*.ipynb
-│   ├── mlp-training-seed-{0..4}-part-*.ipynb
-│   └── time_taken_to_train_gnn_and_mlp_per_seed.csv
-│
-├── installers/                          # OS-specific setup scripts
-│   ├── README.md
-│   ├── Linux/setup_linux.sh
-│   └── Windows/setup_windows.bat + .ps1
-│
-├── Dockerfile                           # Container image definition
-├── docker-compose.yml                   # Dev-mode container orchestration
-├── .dockerignore
-├── .gitignore
-├── LICENSE
-└── README.md
-
-# Not tracked (gitignored):
-#   no_push/            — paper drafts & submission files
-#   research_papers/    — reference PDFs
-#   *.pt / *.pth        — model checkpoints
-#   llama.cpp/          — LLM inference engine
-#   build/ install/ log/ — ROS2 colcon artifacts
-#   installers/macOS/   — untested (no Apple hardware available)
+```text
+Relational_Bias_for_Morphological_Generalization/
+├── IMPLEMENTATION_PLAN.md                  # 20-day technical architecture & milestone plan
+├── README.md
+└── morpho_v2/
+    ├── assets/anybotics_anymal_c/          # ANYmal-C MJCFs, meshes & arenas
+    │   ├── anymal_c_v2.xml                 # Robot MJCF + torso collision + lidar_site + head_cam
+    │   ├── scene_v2.xml                    # Flat-ground training/eval scene
+    │   ├── scene_stairs_v2.xml             # 18m x 18m 3x3 connected stair quilt
+    │   └── demo_apartment.xml              # 24m x 16m 2-story apartment (6 stair types + obstacles)
+    ├── exported/
+    │   ├── policy.onnx                     # Dynamic-graph Opset 17 Metric HeteroGNN (291.9 KB)
+    │   └── policy_meta.json                # Action scaling, scan config, nominal pose & graph spec
+    ├── rl/
+    │   ├── robot_graph.py                  # Metric StaticGraphSpec extractor + synthetic Hexapod (J=18)
+    │   ├── networks.py                     # AsymmetricHeteroGNNActorCritic & zero-loss Phase 1->2 transfer
+    │   ├── env_anymal.py                   # Pure-RL MJX environment (DR, pushes, crash, stumble)
+    │   ├── terrain_arena.py                # Analytic height queries, 9x7 scan & stratified spawn banks
+    │   ├── ppo.py                          # Vectorized Asymmetric PPO trainer & checkpoint manager
+    │   └── tb_logger.py                    # Multi-group TensorBoard diagnostic logger
+    ├── scripts/
+    │   ├── test_env_anymal.py              # Flat env contract, standing & 2048-env throughput check
+    │   ├── test_gnn.py                     # Metric GNN invariance & 12->18 DOF zero-shot shape tests
+    │   ├── test_day5_arena.py              # Stair quilt mj_ray parity, warm-start & Hexapod check
+    │   ├── train_flat.py                   # Phase 1 flat locomotion training (MLP or Metric HeteroGNN)
+    │   ├── train_stairs.py                 # Phase 2 stair quilt & apartment training (--xml, --resume)
+    │   ├── eval_policy.py                  # Interactive viewer evaluation & push-recovery testing
+    │   ├── viz_lidar_arena.py              # Interactive LiDAR ray & 9x7 heightscan visualizer
+    │   ├── export_onnx.py                  # Pure onnx.helper Opset 17 exporter + CPU parity benchmark
+    │   └── demo_stairs_avoidance.py        # Live 2-story apartment ONNX + LiDAR + Dijkstra demo
+    └── ros2_ws/src/                        # Phase 3-4 hand-typed ROS 2 Jazzy C++ workspace
 ```
 
 ---
 
-## 🖥️ Test Environment
+## Quickstart & CLI Reference
 
-This project was developed and all experiments were run on the following hardware:
-
-| Component | Spec |
-|---|---|
-| **OS** | Ubuntu 24.04.4 LTS |
-| **CPU** | Intel Core i5-10300H @ 2.50 GHz (4 cores / 8 threads, up to 4.5 GHz) |
-| **GPU** | NVIDIA GeForce GTX 1650 Ti (4 GB VRAM) |
-| **CUDA** | 13.2 · Driver 595.58.03 |
-| **RAM** | 16 GB |
-| **Storage** | NVMe SSD |
-| **Python** | 3.12.3 |
-
-> **Note:** The GTX 1650 Ti is a **laptop-class GPU with only 4 GB VRAM**. All training (12M PPO steps for GNN, MLP baseline) and zero-shot evaluation completed successfully on this hardware, demonstrating the project is accessible without high-end compute.
-
----
-
-## Installation & Running
-
-### Option A — Docker (Recommended)
-
-The entire environment (ROS2 Jazzy, PyTorch, Gazebo Harmonic, all Python deps) is pre-built into a single Docker image. **No manual dependency installation required.**
-
-#### Step 1 — Download the Docker image
-
-The pre-built image (`hetero_gnn_project.tar`, **8.3 GB**) is archived on Zenodo with a permanent DOI:
-
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.20187567-blue.svg)](https://doi.org/10.5281/zenodo.20187567)
-
-**Primary — Zenodo (permanent, citable):**
-```bash
-wget "https://zenodo.org/records/20187567/files/hetero_gnn_project.tar"
-# or
-curl -L -o hetero_gnn_project.tar "https://zenodo.org/records/20187567/files/hetero_gnn_project.tar"
-```
-
-**Alternative — Google Drive (faster download):**
-```bash
-pip install gdown
-gdown 1tI2VpsGHoFGOhWkKnZxwH05tAVnjoXd5 -O hetero_gnn_project.tar
-```
-
-Or download manually: [Google Drive link](https://drive.google.com/file/d/1tI2VpsGHoFGOhWkKnZxwH05tAVnjoXd5/view?usp=sharing)
-
-Once downloaded, place `hetero_gnn_project.tar` into the OS-specific installer folder (see Step 2).
-
-#### Step 2 — Run the setup script for your OS
-
-| Operating System | Installer location | How to run |
-|---|---|---|
-| 🐧 **Ubuntu / Linux** | `installers/Linux/` | `chmod +x setup_linux.sh && ./setup_linux.sh` |
-| 🪟 **Windows 10/11** | `installers/Windows/` | Double-click `setup_windows.bat` |
-| 🍎 **macOS** | — | Untested — no Apple hardware available |
-
-Each installer folder contains a detailed `README.md` covering prerequisites, step-by-step instructions, and a troubleshooting guide.
-
-> **Hardware note:** An NVIDIA GPU is strictly required for full performance (CUDA + Gazebo hardware rendering).
-
-#### Step 3 — You're in
-
-The setup script drops you into the ROS2 workspace inside the container:
-```
-root@...:/workspace/morpho_gnn_robot/morpho_ros2_ws#
-```
-All ROS2, Python, and Gazebo commands work immediately from here.
-
-#### Building the image yourself (optional)
-
-If you prefer to build from source instead of loading the pre-built `.tar`:
-```bash
-# Build (takes ~20–30 min; requires NVIDIA GPU + Docker + nvidia-container-toolkit)
-docker compose build
-
-# Launch (dev mode — mounts project directory live into /workspace)
-docker compose up
-```
-
----
-
-### Option B — Manual Install
-
-For development or if Docker is not available.
-
-#### Python dependencies
+Activate the virtual environment first:
 
 ```bash
-pip install torch torchvision
-pip install torch-geometric
-pip install pybullet gymnasium scipy numpy wandb
-
-# LLM models (via Ollama)
-ollama pull llama3.1:8b
-ollama pull qwen2.5:7b
+source .venv/bin/activate
 ```
 
-#### ROS2 Deployment (additional)
+### 1. Run Verification Checks
 
 ```bash
-# Ubuntu 24.04 only
-sudo apt install ros-jazzy-desktop ros-jazzy-ros-gz
-
-cd morpho_gnn_robot/morpho_ros2_ws
-source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install --packages-select morpho_robot
-source install/setup.bash
+python -m morpho_v2.scripts.test_env_anymal
+python -m morpho_v2.scripts.test_gnn
+python -m morpho_v2.scripts.test_day5_arena
 ```
 
----
-
-## Usage
-
-### Train the GNN Policy
+### 2. Inspect the Two-Story Apartment Scene
 
 ```bash
-cd morpho_gnn_robot/Training_GNN
-
-# Default run (12M steps, MLP-aligned hyperparameters)
-python train_gnn_ppo.py
-
-# Custom run
-python train_gnn_ppo.py \
-  --total-timesteps 12000000 \
-  --gnn-learning-rate 0.00068 \
-  --actor-learning-rate 0.00045 \
-  --critic-learning-rate 0.00045 \
-  --num-steps 4096 \
-  --clip-coef 0.15 \
-  --hidden-dim 48 \
-  --seed 0 \
-  --checkpoint-dir ./checkpoints \
-  --save-every 70000
-
-# Resume from checkpoint
-python train_gnn_ppo.py \
-  --resume-path ./checkpoints/gnn_ppo_1400000.pt
-
-# Resume without restoring optimizer state (fresh LR)
-python train_gnn_ppo.py \
-  --resume-path ./checkpoints/gnn_ppo_1400000.pt \
-  --resume-optimizer 0
-
-# With W&B logging
-python train_gnn_ppo.py --track 1 --run-name my_run
+python -m mujoco.viewer --mjcf=morpho_v2/assets/anybotics_anymal_c/demo_apartment.xml
 ```
 
-Checkpoints are saved every 70,000 steps and as `gnn_ppo_final.pt` at the end.
-
----
-
-### Fine-Tune on a Target Morphology
-
-Run staged fine-tuning (100K steps head-only → 400K steps full network):
+### 3. Train (Phase 1 Flat → Phase 2 Stairs → Two-Story Apartment)
 
 ```bash
-cd morpho_gnn_robot/Training_GNN
+# Phase 1: Flat locomotion + DR + pushes with Metric HeteroGNN
+python -m morpho_v2.scripts.train_flat --arch gnn
 
-# Fine-tune on hexapod (recommended — same HAA/HFE/KFE vocabulary)
-python finetune_transfer.py \
-  --morphology hexapod \
-  --base-checkpoint ./checkpoints/gnn_ppo_final.pt \
-  --total-steps 500000 \
-  --stage1-steps 100000 \
-  --save-dir ./finetune_out
+# Phase 2a: Zero-loss warm-start onto the 3x3 stair curriculum
+python -m morpho_v2.scripts.train_stairs --total-steps 20000000
 
-# Fine-tune on Unitree Aliengo (requires full-inertia URDF for best results)
-python finetune_transfer.py \
-  --morphology aliengo \
-  --base-checkpoint ./checkpoints/gnn_ppo_final.pt
+# Phase 2b: Resume inside the 24m x 16m apartment with stratified stair spawning + crash & stumble shaping
+python -m morpho_v2.scripts.train_stairs \
+  --xml morpho_v2/assets/anybotics_anymal_c/demo_apartment.xml \
+  --resume morpho_v2/checkpoints/apartment_gnn_v2/best.pkl \
+  --checkpoint-dir morpho_v2/checkpoints/apartment_gnn_v3 \
+  --reset-std -1.10 \
+  --total-steps 20000000 \
+  --lr 3e-4
+
+# Monitor live TensorBoard scalars
+tensorboard --logdir runs/morpho_v2 --port 6006
 ```
 
-**Expected hexapod results:** reward 110 → 416 (+3.8×), survival 47 → 193 steps at 500K steps.
-
----
-
-### Evaluate Zero-Shot vs Fine-Tuned
+### 4. Export Dynamic ONNX & Run Live Autonomous Demo
 
 ```bash
-cd morpho_gnn_robot/Training_GNN
+# Export dynamic-graph policy.onnx + verify ANYmal-C (J=12) and Hexapod (J=18) CPU parity
+python -m morpho_v2.scripts.export_onnx \
+  --checkpoint morpho_v2/checkpoints/apartment_gnn_v3/best.pkl \
+  --out-dir morpho_v2/exported
 
-# Benchmark all morphologies (zero-shot from base checkpoint)
-python eval_comprehensive.py \
-  --base-checkpoint ./checkpoints/gnn_ppo_final.pt \
-  --episodes 20
+# Live autonomous obstacle avoidance + main 8-step stairs -> upstairs backpack
+python -m morpho_v2.scripts.demo_stairs_avoidance
 
-# Include fine-tuned checkpoints for comparison
-python eval_comprehensive.py \
-  --base-checkpoint ./checkpoints/gnn_ppo_final.pt \
-  --finetuned-dir ./finetune_out \
-  --episodes 20
-```
+# Climb the north mid-landing staircase -> upstairs chair
+python -m morpho_v2.scripts.demo_stairs_avoidance --staircase north --goal-object chair
 
-Results written to `eval_comprehensive_results.json`.
-
----
-
-### Run LLM-Guided Policy (PyBullet)
-
-```bash
-cd morpho_gnn_robot/Training_GNN
-
-python run_llm_policy.py \
-  --checkpoint ./checkpoints/gnn_ppo_final.pt \
-  --urdf anymal_stripped.urdf \
-  --instruction "move forward"
-
-python run_llm_policy.py \
-  --checkpoint ./checkpoints/gnn_ppo_final.pt \
-  --instruction "turn left" \
-  --stochastic
-```
-
-PyBullet GUI opens automatically. The policy receives the LLM-mapped velocity command `[vx, wy]` and runs indefinitely until `Ctrl+C`.
-
----
-
-### Zero-Shot Hexapod Transfer
-
-```bash
-cd morpho_gnn_robot/Training_GNN
-
-python test_morphology_transfer.py
-
-python test_morphology_transfer.py ./checkpoints/gnn_ppo_final.pt
-```
-
-This loads the quadruped-trained weights, expands `log_std` from 12→18, remaps running norm statistics, and runs the hexapod in PyBullet GUI in real time.
-
----
-
-### Generate Hexapod URDF
-
-```bash
-cd morpho_gnn_robot/Training_GNN
-python generate_hexapod.py
+# Climb the main staircase + elevated loft steps -> potted plant
+python -m morpho_v2.scripts.demo_stairs_avoidance --goal-object plant
 ```
 
 ---
 
-### Inspect a Checkpoint
+## Git Tracking Policy
 
-```bash
-cd morpho_gnn_robot/Training_GNN
-python check_checkpoint.py
-```
-
----
-
-### Demonstrate MLP Transfer Failure
-
-```bash
-cd morpho_gnn_robot/Training_MLP
-python test_mlp_transfer_failure.py
-```
-
----
-
-### ROS2 Launch (Gazebo)
-
-```bash
-cd morpho_gnn_robot/morpho_ros2_ws
-source /opt/ros/jazzy/setup.bash
-colcon build --packages-select morpho_robot --symlink-install
-source install/setup.bash
-
-# Launch with MLP policy (stable — recommended)
-ros2 launch morpho_robot morpho_robot.launch.py \
-  policy_type:=mlp \
-  mlp_checkpoint:=/path/to/mlp_ppo_10223616.pt
-
-# Launch with GNN policy
-ros2 launch morpho_robot morpho_robot.launch.py \
-  policy_type:=gnn \
-  gnn_checkpoint:=/path/to/gnn_ppo_final.pt
-```
-
-The launch file starts: `robot_state_publisher`, `gz sim` (warehouse world), `parameter_bridge`, `vision_node` (YOLOv8 + depth), `MLP_policy_node` or `gnn_policy_node`, `llm_planner_node`, and `skill_translator_node`.
-
----
-
-## Hyperparameters
-
-| Parameter | Value | Notes |
-|---|---|---|
-| Total timesteps | 12,000,000 | Matched to MLP baseline |
-| `num_steps` | 4,096 | Steps per rollout |
-| `num_minibatches` | 4 | → minibatch size 1024 |
-| `update_epochs` | 6 | Epochs per PPO update |
-| `gamma` | 0.99 | Discount factor |
-| `gae_lambda` | 0.95 | GAE bias-variance trade-off |
-| `clip_coef` | 0.15 | PPO clipping (matched to MLP) |
-| `clip_vloss` | True | Clipped value loss (matched to MLP) |
-| `ent_coef` | 0.005 | Fixed entropy coefficient |
-| `vf_coef` | 0.5 | Value loss coefficient |
-| `max_grad_norm` | 0.5 | Gradient clipping |
-| `target_kl` | 0.015 | KL early-stop threshold |
-| `gnn_learning_rate` | 6.8e-4 | GNN trunk (matched to MLP) |
-| `actor_learning_rate` | 4.5e-4 | Actor head |
-| `critic_learning_rate` | 4.5e-4 | Critic head |
-| LR schedule | Linear decay | Frac from 1.0 → 0.0 over training |
-| `hidden_dim` | 48 | GNN hidden width |
-| `max_episode_steps` | 1,000 | ~2.5 seconds at 400 Hz |
-| `save_every` | 70,000 | Checkpoint interval |
-
----
-
-## Observation & Action Spaces
-
-### Quadruped Observation (39-dim)
-
-| Slice | Dims | Content |
-|---|---|---|
-| `obs[0:12]` | 12 | Joint positions (rad) |
-| `obs[12:24]` | 12 | Joint velocities (rad/s) |
-| `obs[24:27]` | 3 | Body linear velocity (body frame) |
-| `obs[27:30]` | 3 | Body angular velocity (body frame) |
-| `obs[30:34]` | 4 | Body orientation quaternion (yaw-zeroed) |
-| `obs[34:37]` | 3 | Gravity vector in body frame |
-| `obs[37:39]` | 2 | Velocity command `[vx, wy]` |
-
-First 30 dims are running-normalized during training. The last 9 dims are raw.
-
-### Action Space
-
-`[-1, 1]^N` continuous, scaled by 0.6 rad around nominal joint poses. Action smoothing applied (α=0.8 EMA).
-
----
-
-## Reward Function
-
-```
-r = r_alive + r_vel + r_stability + r_torque + r_contact
-
-r_alive     =  0.1  (constant survival bonus)
-r_vel       =  4.0 * exp(-2 * (vx - cmd_vx)²)   ← boosted from 1.5 to break crouching
-             + 1.5 * exp(-2 * (wy - cmd_wy)²)
-             - 0.5  (if cmd_vx > 0.1 and actual vx < 0.15 — standing-still penalty)
-r_stability = -1.0 * (roll² + pitch²)
-             - 0.5 * |lateral_vel|
-r_torque    = -5e-6 * sum(torques²)
-r_contact   = -0.5 if non-foot link touches ground (+ terminates)
-fall        = -250.0 + episode terminates (base_height < 0.25 m or |roll/pitch| > 0.8 rad)
-```
-
----
-
-## Results & Plots
-
-Publication-ready plots are in `morpho_gnn_robot/plots/`:
-
-| File | Description |
-|---|---|
-| `zero_shot_transfer_barplot.png/.pdf` | Bar chart: GNN vs MLP across morphologies |
-| `zero_shot_transfer_boxplot.png/.pdf` | Box plot: episode reward distributions |
-
----
-
-## What Is Tracked by Git
-
-Checkpoints (`.pt`, `.pth`), W&B logs, build artifacts, and large binary weights are **not tracked** (see `.gitignore`).
-
-**Tracked files include:**
-- All Python source files
-- URDF files (`anymal_stripped.urdf`, `hexapod_anymal.urdf`, `anymal.urdf`)
-- ROS2 package config (`package.xml`, `setup.py`, `setup.cfg`, `bridge.yaml`)
-- Launch files and world SDF
-- ANYmal mesh files (`.dae`, textures)
-- Result plots (`plots/*.png`, `plots/*.pdf`)
-- `LICENSE`, `README.md`, `.gitignore`
-
-**Not tracked (gitignored):**
-- `checkpoints/`, `*.pt`, `*.pth`, `*.onnx` — model weights
-- `build/`, `install/`, `log/` — ROS2 colcon artifacts
-- `wandb/`, `runs/` — experiment logs
-- `.venv/`, `__pycache__/`, `*.pyc`
-- `.env`, `*api_key*` — secrets
-- `installers/` — OS setup scripts (distributed separately alongside `hetero_gnn_project.tar`)
-
----
-
-## Deployment Engineering Notes
-
-Several training/deployment mismatches were discovered and resolved during Gazebo integration:
-
-| Issue | Root Cause | Fix |
-|---|---|---|
-| Robot drifts in circles | GNN trained with `wy=0` only → inherent gait asymmetry (back legs produce ~1.5× more action than front legs) | Yaw-rate PI controller via post-action HAA joint offset |
-| Front legs barely visible | Training used PD gains `Kp=150, Kd=5`; Gazebo uses `Kp=1500, Kd=150` (10× stiffer) | Raised `MAX_CMD_STEP` from 0.2→0.5 and `ACTION_SMOOTH_ALPHA` from 0.8→0.6 |
-| OOD `wy` injection | Previous fix injected `wy≠0` into GNN command; GNN was never trained with `wy≠0` | Clamp `wy` to `±0.3` at GNN input; yaw correction applied only to HAA joints post-action |
-| Floor detected as obstacle | Depth ROI included lower 55% of image where floor appears; `front` pixel unfiltered | Tighten ROI to top 40%; filter front pixel by `MIN_OBSTACLE_DIST=2.0m` |
-| LLM never called | `path_clear` check required `closest > 3.0m` but floor always at ~2m → LLM throttled | LLM still called for navigation; reactive fallback handles obstacle-clearing |
-
----
-
-## Research Status
-
-| Component | Status |
-|---|---|
-| MLP baseline training (5 seeds × 12M steps) | ✅ Complete — `mlp_ppo_final.pt` |
-| MLP transfer failure demo | ✅ Complete |
-| GNN policy training (5 seeds × 12M steps) | ✅ Complete — `gnn_ppo_final.pt` |
-| Multi-seed stability (4/5 seeds stable) | ✅ Documented — Seed 1 entropy collapse at 8.97M steps |
-| Zero-shot hexapod transfer (PyBullet) | ✅ 106 ± 25 reward, 47 steps survival |
-| Unitree Aliengo/Go1 architectural compatibility | ✅ GNN executes (MLP cannot load); perf bounded by URDF fidelity |
-| Terrain robustness evaluation | ✅ 95% success at 5° slope (zero-shot) |
-| Hexapod 500K fine-tuning (Kaggle CPU) | ✅ 3.8× reward gain (110 → 416), survival 47 → 193 steps |
-| Hexapod URDF generator | ✅ Complete |
-| LLM planning layer (standalone + ROS2) | ✅ Complete — Qwen 2.5 7B via Ollama |
-| ROS2 / Gazebo: MLP policy deployment | ✅ Stable locomotion + obstacle avoidance |
-| ROS2 / Gazebo: GNN policy deployment | ✅ Forward trot + LLM-guided hexapod navigation |
-| Yaw-rate PI correction (HAA joint offset) | ✅ Eliminates circular drift |
-| PyBullet stderr suppressor | ✅ fd-level redirect — clean training logs |
-| Publication plots | ✅ Generated |
-| **Research paper** | ✅ Written |
+Source files, MJCF arenas, exported ONNX deployment artifacts (`morpho_v2/exported/policy.onnx`, `policy_meta.json`), and documentation are tracked in Git. Training checkpoints (`*.pkl`, `morpho_v2/checkpoints/`), TensorBoard event logs (`runs/`), `.venv/`, and ROS 2 `build/` / `install/` / `log/` outputs are gitignored.
 
 ---
 
@@ -972,5 +359,3 @@ See [LICENSE](./LICENSE).
 ---
 
 *Research project by Chaitanya Parate — MIT World Peace University, Pune.*
-*Conducted as part of an independent research initiative in robot learning and morphological generalization.*
-
