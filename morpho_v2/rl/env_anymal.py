@@ -9,6 +9,7 @@ Uses Option B (Asymmetric Actor-Critic):
 
 from __future__ import annotations
 
+import os
 from typing import Dict, Tuple
 
 import jax
@@ -17,6 +18,29 @@ import mujoco
 import numpy as np
 from flax import struct
 from mujoco import mjx
+
+from .terrain_arena import (
+    DEFAULT_STAIRS_XML,
+    NUM_TERRAIN_LEVELS,
+    SCAN_DIM,
+    add_lidar_noise,
+    build_arena_from_mj_model,
+    build_default_arena,
+    compute_heightscan,
+    generate_arena_xml,
+    query_foot_terrain_height,
+    query_terrain_height,
+    sample_random_spawn_from_bank,
+    sample_spawn_pose,
+)
+
+
+def quat_rotate(q: jax.Array, v: jax.Array) -> jax.Array:
+    """Rotate 3D vector `v` from body frame to world frame using MuJoCo quat [w, x, y, z]."""
+    w = q[0]
+    u = q[1:4]
+    t = 2.0 * jnp.cross(u, v)
+    return v + w * t + jnp.cross(u, t)
 
 
 def quat_rotate_inv(q: jax.Array, v: jax.Array) -> jax.Array:
@@ -84,6 +108,18 @@ class EnvConfig:
     # Observation noise (0.0 for Day 2 baseline; increased on Day 4 for DR)
     obs_noise_scale: float = 0.0
 
+    # Phase 2: Multi-tile box-stair arena & 9x7 elevation scan
+    enable_terrain: bool = False
+    initial_terrain_level: int = 0
+    enable_curriculum: bool = False
+    lidar_noise_scale: float = 1.0
+    lidar_z_bias_max: float = 0.03
+    lidar_xy_jitter_max: float = 0.03
+    lidar_drop_prob: float = 0.08
+    terminate_on_crash: bool = True
+    long_stair_spawn_prob: float = 0.35
+    stair_spawn_prob: float = 0.35
+
     # Reward weights (per-leg air-time & clearance + anti-hopping symmetric diagonal trot)
     only_positive_rewards: bool = True
     w_track_lin_vel: float = 2.5
@@ -96,11 +132,17 @@ class EnvConfig:
     w_lift_sym: float = -400.0
     w_long_air: float = -2.0
     w_stuck: float = -0.5
+    w_stumble: float = 0.0
+    w_dir_align: float = 0.0
+    w_ortho_drift: float = 0.0
+    w_pos_stuck: float = 0.0
+    stuck_dist_thresh: float = 0.20  # m moved relative to ~1.3 s EMA anchor
     w_hip_pos: float = -2.5
     w_base_height: float = -20.0
     w_lin_vel_z: float = -4.0
     w_ang_vel_xy: float = -0.05
     w_orientation: float = -3.0
+    pitch_orient_scale: float = 1.0
     w_torques: float = -2.0e-5
     w_action_rate: float = -0.10
     w_action_smooth2: float = -0.05
@@ -136,6 +178,12 @@ class EnvState:
     dr_mass_scale: jax.Array
     dr_kp_scale: jax.Array
     next_push_step: jax.Array
+    spawn_xy: jax.Array
+    pos_anchor_xy: jax.Array
+    terrain_level: jax.Array
+    lidar_z_bias: jax.Array
+    lidar_xy_jitter: jax.Array
+    ep_track_sum: jax.Array
     rng: jax.Array
     metrics: Dict[str, jax.Array]
 
@@ -150,7 +198,63 @@ class AnymalEnv:
     def __init__(self, cfg: EnvConfig | None = None):
         self.cfg = cfg if cfg is not None else EnvConfig()
 
-        self.mj_model = mujoco.MjModel.from_xml_path(self.cfg.xml_path)
+        xml_path = self.cfg.xml_path
+        if (
+            self.cfg.enable_terrain
+            and xml_path == "morpho_v2/assets/anybotics_anymal_c/scene_v2.xml"
+        ):
+            xml_path = DEFAULT_STAIRS_XML
+        if self.cfg.enable_terrain and xml_path == DEFAULT_STAIRS_XML and not os.path.exists(xml_path):
+            generate_arena_xml(xml_path)
+
+        self.terrain_dim = SCAN_DIM if self.cfg.enable_terrain else 0
+        self._cmd_start = self.cfg.history_len * self.SINGLE_PROPRIO_DIM
+        self._cmd_end = self._cmd_start + 3
+
+        self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
+        if self.cfg.enable_terrain:
+            if xml_path == DEFAULT_STAIRS_XML:
+                self.arena = build_default_arena()
+                self._spawn_bank = None
+                self._stair_spawn_bank = None
+                self._long_stair_spawn_bank = None
+            else:
+                (
+                    self.arena,
+                    spawn_bank_np,
+                    stair_spawn_bank_np,
+                    long_stair_bank_np,
+                ) = build_arena_from_mj_model(self.mj_model)
+                self._spawn_bank = jnp.asarray(spawn_bank_np, dtype=jnp.float32)
+                self._stair_spawn_bank = jnp.asarray(stair_spawn_bank_np, dtype=jnp.float32)
+                self._long_stair_spawn_bank = jnp.asarray(long_stair_bank_np, dtype=jnp.float32)
+            (
+                self._box_centers_xy,
+                self._box_half_xy,
+                self._box_z_tops,
+                self._scan_offsets_xy,
+                self._tile_centers,
+            ) = self.arena.to_jax_arrays()
+            blockers = [
+                b for b in self.arena.boxes if b.name.startswith(("wall_", "obs_", "obj_"))
+            ]
+            if blockers:
+                self._blocker_centers_xyz = jnp.array(
+                    [[b.cx, b.cy, b.cz] for b in blockers], dtype=jnp.float32
+                )
+                self._blocker_half_xyz = jnp.array(
+                    [[b.hx, b.hy, b.hz] for b in blockers], dtype=jnp.float32
+                )
+            else:
+                self._blocker_centers_xyz = jnp.zeros((0, 3), dtype=jnp.float32)
+                self._blocker_half_xyz = jnp.zeros((0, 3), dtype=jnp.float32)
+        else:
+            self.arena = None
+            self._spawn_bank = None
+            self._stair_spawn_bank = None
+            self._long_stair_spawn_bank = None
+            self._blocker_centers_xyz = jnp.zeros((0, 3), dtype=jnp.float32)
+            self._blocker_half_xyz = jnp.zeros((0, 3), dtype=jnp.float32)
         if self.mj_model.nu != 12:
             raise ValueError(f"Expected 12 actuators for ANYmal-C, got {self.mj_model.nu}")
         if not np.isclose(self.mj_model.opt.timestep, 0.002):
@@ -212,6 +316,46 @@ class AnymalEnv:
         self.mjx_model = mjx.put_model(self.mj_model)
         self._mjx_data_template = mjx.put_data(self.mj_model, mj_data)
 
+    def _check_blocker_crash(
+        self,
+        base_pos: jax.Array,
+        base_quat: jax.Array,
+        foot_pos: jax.Array,
+    ) -> jax.Array:
+        """Check if robot torso bumper probes or feet overlap any wall/obstacle/object AABB."""
+        if (not self.cfg.terminate_on_crash) or (self._blocker_centers_xyz.shape[0] == 0):
+            return jnp.bool_(False)
+
+        local_probes = jnp.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.34, 0.0, 0.0],
+                [-0.34, 0.0, 0.0],
+                [0.0, 0.20, 0.0],
+                [0.0, -0.20, 0.0],
+            ],
+            dtype=jnp.float32,
+        )
+        torso_pts = (
+            jax.vmap(quat_rotate, in_axes=(None, 0))(base_quat, local_probes)
+            + base_pos[None, :]
+        )
+        hit_torso = jnp.any(
+            jnp.all(
+                jnp.abs(torso_pts[:, None, :] - self._blocker_centers_xyz[None, :, :])
+                <= (self._blocker_half_xyz[None, :, :] + 0.08),
+                axis=-1,
+            )
+        )
+        hit_foot = jnp.any(
+            jnp.all(
+                jnp.abs(foot_pos[:, None, :] - self._blocker_centers_xyz[None, :, :])
+                <= (self._blocker_half_xyz[None, :, :] + 0.04),
+                axis=-1,
+            )
+        )
+        return hit_torso | hit_foot
+
     @property
     def control_dt(self) -> float:
         return float(self.mj_model.opt.timestep) * self.cfg.decimation
@@ -222,11 +366,11 @@ class AnymalEnv:
 
     @property
     def actor_obs_dim(self) -> int:
-        return self.cfg.history_len * self.SINGLE_PROPRIO_DIM + 3
+        return self.cfg.history_len * self.SINGLE_PROPRIO_DIM + 3 + self.terrain_dim
 
     @property
     def critic_obs_dim(self) -> int:
-        return self.actor_obs_dim + self.PRIVILEGED_DIM
+        return self.actor_obs_dim + self.PRIVILEGED_DIM + self.terrain_dim
 
     def _build_dr_model(
         self,
@@ -313,6 +457,8 @@ class AnymalEnv:
         proprio_history: jax.Array,
         command: jax.Array,
         rng: jax.Array,
+        lidar_z_bias: jax.Array,
+        lidar_xy_jitter: jax.Array,
     ) -> Tuple[
         jax.Array,
         jax.Array,
@@ -322,7 +468,10 @@ class AnymalEnv:
         jax.Array,
         jax.Array,
         jax.Array,
+        jax.Array,
+        jax.Array,
     ]:
+        k_obs, k_lidar = jax.random.split(rng, 2)
         base_quat = data.qpos[3:7]
         # Freejoint qvel[0:3] is world linear velocity; qvel[3:6] is already body-frame angular vel
         lin_vel_b = quat_rotate_inv(base_quat, data.qvel[0:3])
@@ -354,7 +503,7 @@ class AnymalEnv:
                     jnp.zeros((12,)),
                 ]
             )
-            noise = jax.random.normal(rng, frame.shape) * noise_stds * self.cfg.obs_noise_scale
+            noise = jax.random.normal(k_obs, frame.shape) * noise_stds * self.cfg.obs_noise_scale
             frame = frame + noise
 
         # Clip observation frame to guard against single-step contact velocity spikes
@@ -362,21 +511,75 @@ class AnymalEnv:
 
         # Shift history: newest frame at index 0
         new_history = jnp.concatenate([frame[None, :], proprio_history[:-1]], axis=0)
-        actor_obs = jnp.concatenate([new_history.reshape(-1), command], axis=0)
-
         foot_pos = data.geom_xpos[self.foot_geom_ids]
-        contact = foot_pos[:, 2] <= self.cfg.foot_contact_z_thresh
 
-        privileged = jnp.concatenate(
-            [
-                lin_vel_b,
-                jnp.array([data.qpos[2] - 0.53], dtype=jnp.float32),
-                contact.astype(jnp.float32),
-            ],
-            axis=0,
-        )
-        privileged = jnp.clip(privileged, -20.0, 20.0)
-        critic_obs = jnp.concatenate([actor_obs, privileged], axis=0)
+        if self.cfg.enable_terrain:
+            foot_terrain_z = query_foot_terrain_height(
+                foot_pos[:, :2],
+                self._box_centers_xy,
+                self._box_half_xy,
+                self._box_z_tops,
+            )
+            foot_height_rel = foot_pos[:, 2] - foot_terrain_z
+            base_terrain_z = query_terrain_height(
+                data.qpos[0:2],
+                self._box_centers_xy,
+                self._box_half_xy,
+                self._box_z_tops,
+            )
+            base_height_rel = data.qpos[2] - base_terrain_z
+
+            clean_scan = compute_heightscan(
+                data.qpos[0:3],
+                base_quat,
+                self._scan_offsets_xy,
+                self._box_centers_xy,
+                self._box_half_xy,
+                self._box_z_tops,
+            )
+            raw_noisy_scan = compute_heightscan(
+                data.qpos[0:3],
+                base_quat,
+                self._scan_offsets_xy,
+                self._box_centers_xy,
+                self._box_half_xy,
+                self._box_z_tops,
+                xy_jitter=lidar_xy_jitter,
+            )
+            noisy_scan = add_lidar_noise(
+                raw_noisy_scan,
+                k_lidar,
+                lidar_z_bias,
+                noise_scale=self.cfg.lidar_noise_scale,
+                drop_prob=self.cfg.lidar_drop_prob,
+            )
+            actor_obs = jnp.concatenate([new_history.reshape(-1), command, noisy_scan], axis=0)
+            contact = foot_height_rel <= self.cfg.foot_contact_z_thresh
+            privileged = jnp.concatenate(
+                [
+                    lin_vel_b,
+                    jnp.array([base_height_rel - 0.53], dtype=jnp.float32),
+                    contact.astype(jnp.float32),
+                ],
+                axis=0,
+            )
+            privileged = jnp.clip(privileged, -20.0, 20.0)
+            critic_obs = jnp.concatenate([actor_obs, privileged, clean_scan], axis=0)
+        else:
+            foot_height_rel = foot_pos[:, 2]
+            base_height_rel = data.qpos[2]
+            actor_obs = jnp.concatenate([new_history.reshape(-1), command], axis=0)
+            contact = foot_height_rel <= self.cfg.foot_contact_z_thresh
+            privileged = jnp.concatenate(
+                [
+                    lin_vel_b,
+                    jnp.array([base_height_rel - 0.53], dtype=jnp.float32),
+                    contact.astype(jnp.float32),
+                ],
+                axis=0,
+            )
+            privileged = jnp.clip(privileged, -20.0, 20.0)
+            critic_obs = jnp.concatenate([actor_obs, privileged], axis=0)
 
         return (
             actor_obs,
@@ -387,13 +590,30 @@ class AnymalEnv:
             ang_vel_b,
             foot_pos,
             contact,
+            base_height_rel,
+            foot_height_rel,
         )
 
-    def reset(self, rng: jax.Array) -> EnvState:
-        """Reset a single ANYmal-C environment to standing pose with random yaw."""
-        rng, k_yaw, k_q, k_cmd, k_obs, k_dr_f, k_dr_m, k_dr_kp, k_push = jax.random.split(
-            rng, 9
-        )
+    def reset(
+        self,
+        rng: jax.Array,
+        terrain_level: jax.Array | None = None,
+    ) -> EnvState:
+        """Reset a single ANYmal-C environment to standing pose on flat or terrain tile."""
+        (
+            rng,
+            k_yaw,
+            k_q,
+            k_cmd,
+            k_obs,
+            k_dr_f,
+            k_dr_m,
+            k_dr_kp,
+            k_push,
+            k_spawn,
+            k_lbias,
+            k_ljit,
+        ) = jax.random.split(rng, 12)
 
         if self.cfg.enable_dr:
             dr_friction = jax.random.uniform(
@@ -432,10 +652,64 @@ class AnymalEnv:
 
         mjx_model = self._build_dr_model(dr_friction, dr_mass_scale, dr_kp_scale)
 
-        yaw = jax.random.uniform(k_yaw, (), minval=-jnp.pi, maxval=jnp.pi)
+        level = (
+            jnp.int32(self.cfg.initial_terrain_level)
+            if terrain_level is None
+            else terrain_level.astype(jnp.int32)
+        )
         q_pert = jax.random.uniform(k_q, (12,), minval=-0.05, maxval=0.05)
 
-        qpos = self.qpos0.at[3:7].set(yaw_to_quat(yaw))
+        if self.cfg.enable_terrain:
+            if self._spawn_bank is not None:
+                spawn_x, spawn_y, z_ground, yaw = sample_random_spawn_from_bank(
+                    k_spawn,
+                    self._spawn_bank,
+                    self._stair_spawn_bank,
+                    self._long_stair_spawn_bank,
+                    self._box_centers_xy,
+                    self._box_half_xy,
+                    self._box_z_tops,
+                    long_stair_prob=self.cfg.long_stair_spawn_prob,
+                    stair_prob=self.cfg.stair_spawn_prob,
+                )
+                spawn_xy = jnp.array([spawn_x, spawn_y], dtype=jnp.float32)
+            else:
+                spawn_x, spawn_y, yaw = sample_spawn_pose(k_spawn, level, self._tile_centers)
+                spawn_xy = jnp.array([spawn_x, spawn_y], dtype=jnp.float32)
+                z_ground = query_terrain_height(
+                    spawn_xy, self._box_centers_xy, self._box_half_xy, self._box_z_tops
+                )
+            qpos = (
+                self.qpos0.at[0]
+                .set(spawn_x)
+                .at[1]
+                .set(spawn_y)
+                .at[2]
+                .set(z_ground + self.qpos0[2])
+                .at[3:7]
+                .set(yaw_to_quat(yaw))
+            )
+            lidar_z_bias = jax.random.uniform(
+                k_lbias,
+                (),
+                minval=-self.cfg.lidar_z_bias_max,
+                maxval=self.cfg.lidar_z_bias_max,
+                dtype=jnp.float32,
+            )
+            lidar_xy_jitter = jax.random.uniform(
+                k_ljit,
+                (2,),
+                minval=-self.cfg.lidar_xy_jitter_max,
+                maxval=self.cfg.lidar_xy_jitter_max,
+                dtype=jnp.float32,
+            )
+        else:
+            spawn_xy = jnp.zeros(2, dtype=jnp.float32)
+            lidar_z_bias = jnp.float32(0.0)
+            lidar_xy_jitter = jnp.zeros(2, dtype=jnp.float32)
+            yaw = jax.random.uniform(k_yaw, (), minval=-jnp.pi, maxval=jnp.pi)
+            qpos = self.qpos0.at[3:7].set(yaw_to_quat(yaw))
+
         qpos = qpos.at[7:].set(self.q_nom + q_pert)
         qvel = jnp.zeros(self.mj_model.nv, dtype=jnp.float32)
         ctrl = self.q_nom
@@ -447,15 +721,24 @@ class AnymalEnv:
         command = self._sample_command(k_cmd)
         empty_hist = jnp.zeros((self.cfg.history_len, self.SINGLE_PROPRIO_DIM), dtype=jnp.float32)
 
-        actor_obs, critic_obs, history, _, _, _, foot_pos, contact = (
-            self._compute_kinematics_and_obs(data, last_action, empty_hist, command, k_obs)
+        (
+            actor_obs,
+            critic_obs,
+            history,
+            _,
+            _,
+            _,
+            foot_pos,
+            contact,
+            base_height_rel,
+            foot_height_rel,
+        ) = self._compute_kinematics_and_obs(
+            data, last_action, empty_hist, command, k_obs, lidar_z_bias, lidar_xy_jitter
         )
         # Fill initial history with 3 identical initial frames (avoid startup zero-frame spike)
         history = jnp.repeat(history[0:1], self.cfg.history_len, axis=0)
-        actor_obs = jnp.concatenate([history.reshape(-1), command], axis=0)
-        critic_obs = jnp.concatenate(
-            [actor_obs, critic_obs[self.actor_obs_dim :]], axis=0
-        )
+        actor_obs = actor_obs.at[: self._cmd_start].set(history.reshape(-1))
+        critic_obs = critic_obs.at[: self._cmd_start].set(history.reshape(-1))
 
         zero_f = jnp.float32(0.0)
         zero_12 = jnp.zeros(12, dtype=jnp.float32)
@@ -483,6 +766,11 @@ class AnymalEnv:
             "pen_feet_slip": zero_f,
             "pen_long_air": zero_f,
             "pen_stuck": zero_f,
+            "pen_stumble": zero_f,
+            "stumble_rate": zero_f,
+            "dir_align": zero_f,
+            "pen_ortho_drift": zero_f,
+            "pen_pos_stuck": zero_f,
             "pen_hip_pos": zero_f,
             "pen_duty_sym": zero_f,
             "pen_lift_sym": zero_f,
@@ -491,8 +779,8 @@ class AnymalEnv:
             "ang_vel_err": zero_f,
             "pos_x": data.qpos[0],
             "pos_y": data.qpos[1],
-            "base_z": data.qpos[2],
-            "disp_xy": jnp.linalg.norm(data.qpos[0:2]),
+            "base_z": base_height_rel,
+            "disp_xy": zero_f,
             "quat_w": data.qpos[3],
             "quat_x": data.qpos[4],
             "quat_y": data.qpos[5],
@@ -523,11 +811,14 @@ class AnymalEnv:
             "q_dot_abs": zero_12,
             "torque_abs": zero_12,
             "action_abs": zero_12,
-            "foot_z": foot_pos[:, 2].astype(jnp.float32),
+            "foot_z": foot_height_rel.astype(jnp.float32),
             "foot_contact": contact.astype(jnp.float32),
             "foot_slip": zero_4,
             "foot_air_time_leg": zero_4,
             "foot_clearance_leg": zero_4,
+            "terrain_level": level.astype(jnp.float32),
+            "crashed": zero_f,
+            "fell": zero_f,
         }
 
         return EnvState(
@@ -552,13 +843,21 @@ class AnymalEnv:
             dr_mass_scale=dr_mass_scale,
             dr_kp_scale=dr_kp_scale,
             next_push_step=next_push_step,
+            spawn_xy=spawn_xy,
+            pos_anchor_xy=spawn_xy,
+            terrain_level=level,
+            lidar_z_bias=lidar_z_bias,
+            lidar_xy_jitter=lidar_xy_jitter,
+            ep_track_sum=zero_f,
             rng=rng,
             metrics=metrics,
         )
 
     def step(self, state: EnvState, action: jax.Array) -> EnvState:
         """Advance one 50 Hz policy step (10 x 500 Hz MJX physics substeps)."""
-        rng, k_obs, k_cmd, k_reset, k_push_v, k_push_dt = jax.random.split(state.rng, 6)
+        rng, k_obs, k_cmd, k_reset, k_push_v, k_push_dt, k_lvl = jax.random.split(
+            state.rng, 7
+        )
 
         mjx_model = self._build_dr_model(
             state.dr_friction, state.dr_mass_scale, state.dr_kp_scale
@@ -618,8 +917,16 @@ class AnymalEnv:
             ang_vel_b,
             foot_pos,
             contact,
+            base_height_rel,
+            foot_height_rel,
         ) = self._compute_kinematics_and_obs(
-            data, filtered_action, state.proprio_history, state.command, k_obs
+            data,
+            filtered_action,
+            state.proprio_history,
+            state.command,
+            k_obs,
+            state.lidar_z_bias,
+            state.lidar_xy_jitter,
         )
 
         # --- Reward terms (Rudin et al. style) ---
@@ -658,7 +965,7 @@ class AnymalEnv:
         w_clr_leg = jnp.asarray(cfg.w_foot_clearance_per_leg, dtype=jnp.float32)
         swing_active = (~contact_filt) & (air_time < 0.35)
         clr_gauss = jnp.exp(
-            -jnp.square(foot_pos[:, 2] - cfg.target_swing_foot_z) / (0.05 ** 2)
+            -jnp.square(foot_height_rel - cfg.target_swing_foot_z) / (0.05 ** 2)
         )
         clearance_per_leg = (
             w_clr_leg
@@ -678,7 +985,7 @@ class AnymalEnv:
 
         # Moving-average gait symmetry across all 4 legs (~1.0 s window at 50 Hz)
         next_duty_ema = 0.98 * state.duty_ema + 0.02 * contact_filt.astype(jnp.float32)
-        next_foot_z_ema = 0.98 * state.foot_z_ema + 0.02 * jnp.clip(foot_pos[:, 2], 0.0, 0.25)
+        next_foot_z_ema = 0.98 * state.foot_z_ema + 0.02 * jnp.clip(foot_height_rel, 0.0, 0.25)
         r_duty_sym = (
             jnp.square(next_duty_ema[0] - next_duty_ema[1])
             + jnp.square(next_duty_ema[2] - next_duty_ema[3])
@@ -699,15 +1006,56 @@ class AnymalEnv:
             & (jnp.linalg.norm(state.command[:2]) > 0.25)
         ).astype(jnp.float32)
 
+        # Directional alignment & orthogonal X<->Y drift shaping
+        cmd_xy = state.command[:2]
+        cmd_speed = jnp.linalg.norm(cmd_xy)
+        has_lin_cmd = (cmd_speed > 0.15).astype(jnp.float32)
+        cmd_dir = cmd_xy / jnp.maximum(cmd_speed, 1.0e-4)
+        v_parallel = jnp.dot(lin_vel_b[:2], cmd_dir)
+        v_ortho_vec = lin_vel_b[:2] - v_parallel * cmd_dir
+        v_ortho_sq = jnp.sum(jnp.square(v_ortho_vec))
+        progress = jnp.clip(v_parallel / jnp.maximum(cmd_speed, 0.25), 0.0, 1.0)
+        r_dir_align = progress * jnp.exp(-v_ortho_sq / 0.09) * has_lin_cmd
+        r_ortho_drift = v_ortho_sq * has_lin_cmd
+
+        # Position-stuck penalty relative to ~1.3 s EMA anchor (catches bouncing against risers)
+        next_pos_anchor_xy = 0.985 * state.pos_anchor_xy + 0.015 * data.qpos[0:2]
+        recent_move = jnp.linalg.norm(data.qpos[0:2] - next_pos_anchor_xy)
+        should_move = ((cmd_speed > 0.25) & (state.step_count > 50)).astype(jnp.float32)
+        r_pos_stuck = (
+            jnp.clip(
+                (cfg.stuck_dist_thresh - recent_move)
+                / jnp.maximum(cfg.stuck_dist_thresh, 1.0e-4),
+                0.0,
+                1.0,
+            )
+            * should_move
+        )
+
         # Stability & smoothness penalties
         q_post_err = data.qpos[7:] - self.q_posture
         # Enforce full HAA tuck during forward/turn/stand; relax during lateral strafing
         strafe_scale = jnp.where(jnp.abs(state.command[1]) > 0.15, 0.4, 1.0)
         r_hip_pos = strafe_scale * jnp.sum(jnp.square(q_post_err[0::3]))
-        r_base_height = jnp.square(data.qpos[2] - cfg.target_base_height)
+        r_base_height = jnp.square(base_height_rel - cfg.target_base_height)
         r_lin_vel_z = jnp.square(lin_vel_b[2])
         r_ang_vel_xy = jnp.sum(jnp.square(ang_vel_b[:2]))
-        r_orientation = jnp.sum(jnp.square(g_b[:2]))
+        r_orientation = cfg.pitch_orient_scale * jnp.square(g_b[0]) + jnp.square(g_b[1])
+
+        # Vertical-riser foot stumble penalty (foot sphere hitting near-vertical face |nz| < 0.5)
+        c_impl = data._impl.contact
+        active_c = c_impl.dist < 0.005
+        vertical_hit = jnp.abs(c_impl.frame[:, 0, 2]) < 0.5
+        g1, g2 = c_impl.geom[:, 0], c_impl.geom[:, 1]
+        valid_geoms = (g1 >= 0) & (g2 >= 0)
+        foot_c = (
+            jnp.any(g1[:, None] == self.foot_geom_ids[None, :], axis=-1)
+            | jnp.any(g2[:, None] == self.foot_geom_ids[None, :], axis=-1)
+        )
+        r_stumble = jnp.minimum(
+            jnp.sum((active_c & vertical_hit & valid_geoms & foot_c).astype(jnp.float32)),
+            4.0,
+        )
         r_torques = jnp.sum(jnp.square(data.actuator_force))
         r_action_rate = jnp.sum(jnp.square(raw_action - state.last_action))
         r_action_smooth2 = jnp.sum(
@@ -751,6 +1099,10 @@ class AnymalEnv:
             + cfg.w_feet_slip * r_feet_slip
             + cfg.w_long_air * r_long_air
             + cfg.w_stuck * r_stuck
+            + cfg.w_stumble * r_stumble
+            + cfg.w_dir_align * r_dir_align
+            + cfg.w_ortho_drift * r_ortho_drift
+            + cfg.w_pos_stuck * r_pos_stuck
             + cfg.w_hip_pos * r_hip_pos
             + cfg.w_duty_sym * r_duty_sym
             + cfg.w_lift_sym * r_lift_sym
@@ -766,19 +1118,18 @@ class AnymalEnv:
             | jnp.any(jnp.abs(data.qvel) > 100.0)
             | (~jnp.isfinite(reward_raw))
         )
-        fell = (data.qpos[2] < cfg.min_base_height) | (g_b[2] > cfg.max_tilt_gz)
-        terminated_bool = fell | is_unstable
+        crashed = self._check_blocker_crash(data.qpos[0:3], data.qpos[3:7], foot_pos)
+        fell = (base_height_rel < cfg.min_base_height) | (g_b[2] > cfg.max_tilt_gz)
+        terminated_bool = fell | crashed | is_unstable
         truncated_bool = (next_step >= cfg.episode_length) & (~terminated_bool)
         done_bool = terminated_bool | truncated_bool
 
         # Resample command mid-episode every cmd_resample_steps
         resample = (next_step % cfg.cmd_resample_steps) == 0
         next_cmd = jnp.where(resample, self._sample_command(k_cmd), state.command)
-        # Update trailing 3 command dims in actor_obs and critic_obs if command resampled
-        next_actor_obs = next_actor_obs.at[-3:].set(next_cmd)
-        next_critic_obs = next_critic_obs.at[self.actor_obs_dim - 3 : self.actor_obs_dim].set(
-            next_cmd
-        )
+        # Update command slice in actor_obs and critic_obs if command resampled
+        next_actor_obs = next_actor_obs.at[self._cmd_start : self._cmd_end].set(next_cmd)
+        next_critic_obs = next_critic_obs.at[self._cmd_start : self._cmd_end].set(next_cmd)
 
         # Clean unstable/NaN values from reward/obs/metrics before logging or bootstrapping
         reward = jnp.where(is_unstable, jnp.float32(0.0), reward)
@@ -786,8 +1137,21 @@ class AnymalEnv:
         lin_vel_err_safe = jnp.where(is_unstable, jnp.float32(0.0), jnp.sqrt(lin_vel_err_sq))
         ang_vel_err_safe = jnp.where(is_unstable, jnp.float32(0.0), jnp.sqrt(ang_vel_err_sq))
 
-        # --- Branchless auto-reset ---
-        reset_state = self.reset(k_reset)
+        # --- Branchless auto-reset & Day 6 spawn curriculum ---
+        disp_xy = jnp.linalg.norm(data.qpos[0:2] - state.spawn_xy)
+        next_ep_track_sum = state.ep_track_sum + jnp.where(is_unstable, jnp.float32(0.0), r_track_lin)
+        mean_track = next_ep_track_sum / jnp.maximum(next_step.astype(jnp.float32), 1.0)
+        promote = truncated_bool & (mean_track > 0.65) & (disp_xy > 1.5)
+        demote = terminated_bool & (next_step < 400)
+        raw_next = state.terrain_level + jnp.where(promote, 1, jnp.where(demote, -1, 0))
+        wrap_level = jax.random.randint(k_lvl, (), 0, NUM_TERRAIN_LEVELS, dtype=jnp.int32)
+        next_level = jnp.where(
+            raw_next >= NUM_TERRAIN_LEVELS,
+            wrap_level,
+            jnp.maximum(raw_next, 0),
+        )
+        reset_level = jnp.where(self.cfg.enable_curriculum, next_level, state.terrain_level)
+        reset_state = self.reset(k_reset, terrain_level=reset_level)
         merged_data = data.where(done_bool, reset_state.data)
 
         def select(r_val, c_val):
@@ -824,6 +1188,11 @@ class AnymalEnv:
             "pen_feet_slip": safe_s(cfg.w_feet_slip * r_feet_slip),
             "pen_long_air": safe_s(cfg.w_long_air * r_long_air),
             "pen_stuck": safe_s(cfg.w_stuck * r_stuck),
+            "pen_stumble": safe_s(cfg.w_stumble * r_stumble),
+            "stumble_rate": safe_s((r_stumble > 0.5).astype(jnp.float32)),
+            "dir_align": safe_s(cfg.w_dir_align * r_dir_align),
+            "pen_ortho_drift": safe_s(cfg.w_ortho_drift * r_ortho_drift),
+            "pen_pos_stuck": safe_s(cfg.w_pos_stuck * r_pos_stuck),
             "pen_hip_pos": safe_s(cfg.w_hip_pos * r_hip_pos),
             "pen_duty_sym": safe_s(cfg.w_duty_sym * r_duty_sym),
             "pen_lift_sym": safe_s(cfg.w_lift_sym * r_lift_sym),
@@ -832,8 +1201,8 @@ class AnymalEnv:
             "ang_vel_err": ang_vel_err_safe,
             "pos_x": safe_s(data.qpos[0]),
             "pos_y": safe_s(data.qpos[1]),
-            "base_z": safe_s(data.qpos[2], 0.53),
-            "disp_xy": safe_s(jnp.linalg.norm(data.qpos[0:2])),
+            "base_z": safe_s(base_height_rel, 0.53),
+            "disp_xy": safe_s(disp_xy),
             "quat_w": safe_s(data.qpos[3], 1.0),
             "quat_x": safe_s(data.qpos[4]),
             "quat_y": safe_s(data.qpos[5]),
@@ -864,11 +1233,14 @@ class AnymalEnv:
             "q_dot_abs": safe_v(jnp.abs(data.qvel[6:])),
             "torque_abs": safe_v(torque_abs),
             "action_abs": jnp.abs(filtered_action).astype(jnp.float32),
-            "foot_z": safe_v(foot_pos[:, 2]),
+            "foot_z": safe_v(foot_height_rel),
             "foot_contact": contact.astype(jnp.float32),
             "foot_slip": safe_v(per_foot_slip),
             "foot_air_time_leg": safe_v(air_rew_per_leg),
             "foot_clearance_leg": safe_v(clearance_per_leg),
+            "terrain_level": state.terrain_level.astype(jnp.float32),
+            "crashed": safe_s(crashed.astype(jnp.float32)),
+            "fell": safe_s(fell.astype(jnp.float32)),
         }
 
         return EnvState(
@@ -893,6 +1265,12 @@ class AnymalEnv:
             dr_mass_scale=select(reset_state.dr_mass_scale, state.dr_mass_scale),
             dr_kp_scale=select(reset_state.dr_kp_scale, state.dr_kp_scale),
             next_push_step=select(reset_state.next_push_step, next_push_step),
+            spawn_xy=select(reset_state.spawn_xy, state.spawn_xy),
+            pos_anchor_xy=select(reset_state.pos_anchor_xy, next_pos_anchor_xy),
+            terrain_level=select(reset_state.terrain_level, state.terrain_level),
+            lidar_z_bias=select(reset_state.lidar_z_bias, state.lidar_z_bias),
+            lidar_xy_jitter=select(reset_state.lidar_xy_jitter, state.lidar_xy_jitter),
+            ep_track_sum=select(reset_state.ep_track_sum, next_ep_track_sum),
             rng=rng,
             metrics=metrics,
         )

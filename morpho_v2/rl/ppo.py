@@ -20,6 +20,7 @@ from .networks import (
     RunningMeanStd,
     gaussian_entropy,
     gaussian_log_prob,
+    transfer_flat_params_to_terrain,
 )
 from .tb_logger import TBLogger
 
@@ -47,6 +48,8 @@ class PPOConfig:
     checkpoint_dir: str = "morpho_v2/checkpoints/flat_mlp"
     tb_log_dir: Optional[str] = None
     resume_from: Optional[str] = None
+    warm_start_from: Optional[str] = None
+    reset_log_std: Optional[float] = None
 
 
 @struct.dataclass
@@ -167,6 +170,45 @@ def train_ppo(
         print(
             f"[PPO] Resumed weights & RMS from {cfg.resume_from} "
             f"(prev steps={ckpt.get('env_steps', 0):,})"
+        )
+    elif cfg.warm_start_from:
+        ckpt = load_checkpoint(cfg.warm_start_from)
+        flat_params = jax.tree_util.tree_map(jnp.asarray, ckpt["params"])
+        params = transfer_flat_params_to_terrain(
+            flat_params, params, privileged_dim=env.PRIVILEGED_DIM
+        )
+        p_cmd_dim = env.actor_obs_dim - env.terrain_dim
+        priv_dim = env.PRIVILEGED_DIM
+        flat_mean = jnp.asarray(ckpt["critic_rms"]["mean"], dtype=jnp.float32)
+        flat_var = jnp.asarray(ckpt["critic_rms"]["var"], dtype=jnp.float32)
+        terr_mean = jnp.zeros((env.critic_obs_dim,), dtype=jnp.float32)
+        terr_var = jnp.ones((env.critic_obs_dim,), dtype=jnp.float32)
+        terr_mean = terr_mean.at[:p_cmd_dim].set(flat_mean[:p_cmd_dim])
+        terr_var = terr_var.at[:p_cmd_dim].set(flat_var[:p_cmd_dim])
+        priv_s = env.actor_obs_dim
+        terr_mean = terr_mean.at[priv_s : priv_s + priv_dim].set(
+            flat_mean[p_cmd_dim : p_cmd_dim + priv_dim]
+        )
+        terr_var = terr_var.at[priv_s : priv_s + priv_dim].set(
+            flat_var[p_cmd_dim : p_cmd_dim + priv_dim]
+        )
+        critic_rms = RunningMeanStd(
+            mean=terr_mean,
+            var=terr_var,
+            count=jnp.float32(ckpt["critic_rms"]["count"]),
+        )
+        print(
+            f"[PPO] Warm-started terrain model from {cfg.warm_start_from} "
+            f"(zero-loss Phase 1 -> Phase 2 transfer)"
+        )
+
+    if cfg.reset_log_std is not None and isinstance(model, AsymmetricHeteroGNNActorCritic):
+        inner = {k: v for k, v in params["params"].items()}
+        inner["role_log_std"] = jnp.full((3,), cfg.reset_log_std, dtype=jnp.float32)
+        params = {**params, "params": inner}
+        print(
+            f"[PPO] Reset role_log_std -> {cfg.reset_log_std:.2f} "
+            f"(std={float(np.exp(cfg.reset_log_std)):.3f})"
         )
 
     opt_state = optimizer.init(params)
@@ -375,6 +417,8 @@ def train_ppo(
                 "track_lin": jnp.mean(env_metrics_b["track_lin_vel"]),
                 "air_time": jnp.mean(env_metrics_b["feet_air_time"]),
                 "term_per_1k": jnp.mean(terminated_b) * 1000.0,
+                "crash_per_1k": jnp.mean(env_metrics_b["crashed"]) * 1000.0,
+                "fall_per_1k": jnp.mean(env_metrics_b["fell"]) * 1000.0,
                 "trunc_per_1k": jnp.mean(truncated_b) * 1000.0,
                 "pg_loss": pg_l,
                 "v_loss": v_l,
@@ -418,6 +462,10 @@ def train_ppo(
         f"{'ang_err':>7} | {'trk_v':>5} | {'air_t':>6} | {'z':>5} | {'term/1k':>7} | "
         f"{'std':>5} | {'kl':>6} | {'v_loss':>7}"
     )
+    if env.cfg.enable_terrain and env.cfg.terminate_on_crash:
+        header = f"{header} | {'crsh/1k':>7}"
+    if env.cfg.enable_terrain:
+        header = f"{header} | {'lvl':>4}"
     print(header)
     print("-" * len(header))
 
@@ -451,13 +499,21 @@ def train_ppo(
             }
             tb_metrics["sps"] = np.asarray(sps, dtype=np.float64)
             tb.log_training_metrics(env_steps, tb_metrics)
+            tb.flush()
 
             m = {k: float(v) for k, v in tb_metrics.items() if v.ndim == 0}
+            crash_col = (
+                f" | {m['crash_per_1k']:7.2f}"
+                if (env.cfg.enable_terrain and env.cfg.terminate_on_crash)
+                else ""
+            )
+            lvl_col = f" | {m['terrain_level']:4.2f}" if env.cfg.enable_terrain else ""
             print(
                 f"{updates_done:5d} | {env_steps:10,d} | {sps:8,.0f} | "
                 f"{m['step_rew']:7.4f} | {m['lin_err']:7.3f} | {m['ang_err']:7.3f} | "
                 f"{m['track_lin']:5.3f} | {m['air_time']:6.3f} | {m['base_z']:5.3f} | "
                 f"{m['term_per_1k']:7.2f} | {m['std']:5.3f} | {m['kl']:6.4f} | {m['v_loss']:7.4f}"
+                f"{crash_col}{lvl_col}"
             )
 
             if isinstance(model, AsymmetricHeteroGNNActorCritic):
@@ -467,6 +523,7 @@ def train_ppo(
                     "d_model": model.d_model,
                     "num_heads": model.num_heads,
                     "num_layers": model.num_layers,
+                    "terrain_dim": model.terrain_dim,
                     "critic_hidden": model.critic_hidden,
                     "graph": model.graph.to_dict(),
                 }
@@ -497,6 +554,7 @@ def train_ppo(
                     "action_clip": env.cfg.action_clip,
                     "action_filter_alpha": env.cfg.action_filter_alpha,
                     "history_len": env.cfg.history_len,
+                    "enable_terrain": env.cfg.enable_terrain,
                 },
                 "model_cfg": model_cfg,
                 "env_steps": env_steps,
@@ -507,8 +565,13 @@ def train_ppo(
                 save_checkpoint(os.path.join(cfg.checkpoint_dir, "latest.pkl"), ckpt_payload)
                 tb.flush()
 
-            if m["term_per_1k"] < 5.0 and m["step_rew"] > best_rew and updates_done >= cfg.log_interval:
-                best_rew = m["step_rew"]
+            best_score = (
+                m["step_rew"] * (1.0 + 0.25 * m["terrain_level"])
+                if env.cfg.enable_terrain
+                else m["step_rew"]
+            )
+            if m["fall_per_1k"] < 5.0 and best_score > best_rew and updates_done >= cfg.log_interval:
+                best_rew = best_score
                 save_checkpoint(os.path.join(cfg.checkpoint_dir, "best.pkl"), ckpt_payload)
     finally:
         tb.close()

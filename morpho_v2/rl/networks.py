@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+import copy
+from typing import Any, Dict, Tuple
 
 import flax.linen as nn
 import jax
@@ -135,6 +136,53 @@ class AsymmetricMLPActorCritic(nn.Module):
         return mean, log_std, val
 
 
+def transfer_flat_params_to_terrain(
+    flat_params: Dict[str, Any],
+    terrain_params: Dict[str, Any],
+    privileged_dim: int = 8,
+) -> Dict[str, Any]:
+    """Copy Phase 1 flat GNN + Critic weights into a Phase 2 terrain model (zero-loss).
+
+    - Copies `base_encoder`, `joint_encoder`, `gat_*`, `final_norm`, `action_head`,
+      and `role_log_std` verbatim from `flat_params`.
+    - Keeps `terrain_encoder` zero-initialized so initial actions match Phase 1 identically.
+    - Embeds `critic_net/Dense_0/kernel` (e.g., 137 -> 263) with zeros on noisy/clean scan slots
+      and copies `Dense_0/bias` plus all remaining critic layers verbatim.
+    """
+    out = copy.deepcopy(terrain_params)
+    src = flat_params["params"]
+    dst = out["params"]
+
+    for key in src:
+        if key == "critic_net":
+            continue
+        if key in dst:
+            dst[key] = copy.deepcopy(src[key])
+
+    src_critic = src["critic_net"]
+    dst_critic = dst["critic_net"]
+    for layer_name, src_layer in src_critic.items():
+        if layer_name == "Dense_0":
+            flat_w = jnp.asarray(src_layer["kernel"])
+            terr_w = jnp.asarray(dst_critic["Dense_0"]["kernel"])
+            flat_in = flat_w.shape[0]
+            terr_in = terr_w.shape[0]
+            proprio_cmd_dim = flat_in - privileged_dim
+            terrain_dim = (terr_in - flat_in) // 2
+            new_w = jnp.zeros_like(terr_w)
+            new_w = new_w.at[:proprio_cmd_dim].set(flat_w[:proprio_cmd_dim])
+            priv_start = proprio_cmd_dim + terrain_dim
+            new_w = new_w.at[priv_start : priv_start + privileged_dim].set(
+                flat_w[proprio_cmd_dim:flat_in]
+            )
+            dst_critic["Dense_0"]["kernel"] = new_w
+            dst_critic["Dense_0"]["bias"] = jnp.asarray(src_layer["bias"])
+        else:
+            dst_critic[layer_name] = copy.deepcopy(src_layer)
+
+    return out
+
+
 class _NodeEncoder(nn.Module):
     d_model: int
 
@@ -225,6 +273,22 @@ class _JointActionHead(nn.Module):
         return jnp.squeeze(x, axis=-1)
 
 
+class _TerrainEncoder(nn.Module):
+    """Zero-initialized local heightscan encoder for zero-loss flat -> stair warm-start."""
+
+    d_model: int = 64
+
+    @nn.compact
+    def __call__(self, heightscan: jax.Array) -> jax.Array:
+        x = nn.Dense(64, kernel_init=nn.initializers.orthogonal(np.sqrt(2.0)))(heightscan)
+        x = nn.elu(x)
+        return nn.Dense(
+            self.d_model,
+            kernel_init=nn.initializers.zeros,
+            bias_init=nn.initializers.zeros,
+        )(x)
+
+
 class AsymmetricHeteroGNNActorCritic(nn.Module):
     """Morphology-agnostic Metric Heterogeneous GNN Actor + Privileged Critic.
 
@@ -240,6 +304,7 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
     d_model: int = 64
     num_heads: int = 4
     num_layers: int = 2
+    terrain_dim: int = 0
     critic_hidden: Tuple[int, ...] = (256, 256, 128)
     init_log_std: float = -0.4
     min_log_std: float = -1.6
@@ -247,6 +312,8 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
 
     def setup(self) -> None:
         self.base_encoder = _NodeEncoder(d_model=self.d_model, name="base_encoder")
+        if self.terrain_dim > 0:
+            self.terrain_encoder = _TerrainEncoder(d_model=self.d_model, name="terrain_encoder")
         self.joint_encoder = _NodeEncoder(d_model=self.d_model, name="joint_encoder")
         self.gnn_layers = [
             _EdgeGraphAttentionLayer(
@@ -283,8 +350,15 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
         num_joints = joint_static.shape[0]
         hist = self.history_len
 
-        cmd = actor_obs[..., -3:]
-        frames = actor_obs[..., :-3].reshape(*lead_shape, hist, 6 + 3 * num_joints)
+        if self.terrain_dim > 0:
+            proprio_cmd = actor_obs[..., : -self.terrain_dim]
+            heightscan = actor_obs[..., -self.terrain_dim :]
+        else:
+            proprio_cmd = actor_obs
+            heightscan = None
+
+        cmd = proprio_cmd[..., -3:]
+        frames = proprio_cmd[..., :-3].reshape(*lead_shape, hist, 6 + 3 * num_joints)
 
         base_hist = frames[..., :, :6].reshape(*lead_shape, hist * 6)
         base_in = jnp.concatenate([base_hist, cmd], axis=-1)
@@ -304,7 +378,10 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
         )
         joint_in = jnp.concatenate([j_dyn, j_static_b, global_ctx_b], axis=-1)
 
-        h_base = self.base_encoder(base_in)[..., None, :]  # (..., 1, d_model)
+        h_base = self.base_encoder(base_in)
+        if heightscan is not None:
+            h_base = h_base + self.terrain_encoder(heightscan)
+        h_base = h_base[..., None, :]  # (..., 1, d_model)
         h_joints = self.joint_encoder(joint_in)  # (..., J, d_model)
         h = jnp.concatenate([h_base, h_joints], axis=-2)  # (..., 1 + J, d_model)
 
@@ -331,3 +408,50 @@ class AsymmetricHeteroGNNActorCritic(nn.Module):
         mean, log_std = self.act(actor_obs)
         val = self.value(critic_obs)
         return mean, log_std, val
+
+
+def transfer_flat_params_to_terrain(
+    flat_params: Dict[str, Any],
+    terrain_params: Dict[str, Any],
+    privileged_dim: int = 8,
+) -> Dict[str, Any]:
+    """Copy Phase 1 flat GNN + Critic weights into a Phase 2 terrain model (zero-loss).
+
+    - Copies `base_encoder`, `joint_encoder`, `gat_*`, `final_norm`, `action_head`,
+      and `role_log_std` verbatim from `flat_params`.
+    - Keeps `terrain_encoder` zero-initialized so initial actions match Phase 1 identically.
+    - Embeds `critic_net/Dense_0/kernel` (e.g., 137 -> 263) with zeros on noisy/clean scan slots
+      and copies `Dense_0/bias` plus all remaining critic layers verbatim.
+    """
+    out = copy.deepcopy(terrain_params)
+    src = flat_params["params"]
+    dst = out["params"]
+
+    for key in src:
+        if key == "critic_net":
+            continue
+        if key in dst:
+            dst[key] = copy.deepcopy(src[key])
+
+    src_critic = src["critic_net"]
+    dst_critic = dst["critic_net"]
+    for layer_name, src_layer in src_critic.items():
+        if layer_name == "Dense_0":
+            flat_w = jnp.asarray(src_layer["kernel"])
+            terr_w = jnp.asarray(dst_critic["Dense_0"]["kernel"])
+            flat_in = flat_w.shape[0]
+            terr_in = terr_w.shape[0]
+            proprio_cmd_dim = flat_in - privileged_dim
+            terrain_dim = (terr_in - flat_in) // 2
+            new_w = jnp.zeros_like(terr_w)
+            new_w = new_w.at[:proprio_cmd_dim].set(flat_w[:proprio_cmd_dim])
+            priv_start = proprio_cmd_dim + terrain_dim
+            new_w = new_w.at[priv_start : priv_start + privileged_dim].set(
+                flat_w[proprio_cmd_dim:flat_in]
+            )
+            dst_critic["Dense_0"]["kernel"] = new_w
+            dst_critic["Dense_0"]["bias"] = jnp.asarray(src_layer["bias"])
+        else:
+            dst_critic[layer_name] = copy.deepcopy(src_layer)
+
+    return out

@@ -85,6 +85,10 @@ class TBLogger:
             ("pen_feet_slip", "pen_feet_slip"),
             ("pen_long_air", "pen_long_air"),
             ("pen_stuck", "pen_stuck"),
+            ("pen_stumble", "pen_stumble"),
+            ("dir_align", "dir_align"),
+            ("pen_ortho_drift", "pen_ortho_drift"),
+            ("pen_pos_stuck", "pen_pos_stuck"),
             ("pen_hip_pos", "pen_hip_pos"),
             ("pen_duty_sym", "pen_duty_sym"),
             ("pen_lift_sym", "pen_lift_sym"),
@@ -98,6 +102,7 @@ class TBLogger:
             ("pos_y", "pos_y"),
             ("base_z", "pos_z"),
             ("disp_xy", "disp_xy"),
+            ("terrain_level", "terrain_level"),
             ("quat_w", "quat_w"),
             ("quat_x", "quat_x"),
             ("quat_y", "quat_y"),
@@ -164,6 +169,8 @@ class TBLogger:
         # 05_feet_gait
         if "air_time" in metrics:
             self._add("05_feet_gait/feet_air_time", metrics["air_time"], step)
+        if "stumble_rate" in metrics:
+            self._add("05_feet_gait/stumble_rate", metrics["stumble_rate"], step)
         foot_contact = np.asarray(metrics["foot_contact"]) if "foot_contact" in metrics else None
         foot_z = np.asarray(metrics["foot_z"]) if "foot_z" in metrics else None
         foot_slip = np.asarray(metrics["foot_slip"]) if "foot_slip" in metrics else None
@@ -190,6 +197,8 @@ class TBLogger:
             ("clip_frac", "clip_frac"),
             ("sps", "sps"),
             ("term_per_1k", "term_per_1k"),
+            ("crash_per_1k", "crash_per_1k"),
+            ("fall_per_1k", "fall_per_1k"),
             ("trunc_per_1k", "trunc_per_1k"),
             ("std", "std_mean"),
         ):

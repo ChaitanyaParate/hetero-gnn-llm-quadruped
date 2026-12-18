@@ -106,8 +106,10 @@
       <freejoint/>
       <inertial mass="19.2035" pos="0.0025 0 0.0502071" quat="0.5 0.5 0.5 0.5"
         diaginertia="0.639559 0.624031 0.217374"/>
-      <geom name="base_collision" class="collision" type="box" size="0.34 0.14 0.08" pos="0 0 0.02"
+      <geom name="base_collision" class="collision" type="sphere" size="0.14" pos="0 0 0.02"
         friction="0.4 0.02 0.01"/>
+      <site name="lidar_site" pos="0.25 0 0.15" size="0.025" rgba="0 0.9 1 1"/>
+      <camera name="head_cam" pos="0.38 0 0.08" xyaxes="0 -1 0 0 0 1" fovy="65"/>
       <geom mesh="base_0" material="green" class="visual"/>
       <geom mesh="base_1" material="yellow" class="visual"/>
       <geom mesh="base_2" material="red" class="visual"/>
