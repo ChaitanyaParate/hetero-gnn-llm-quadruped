@@ -1,0 +1,12 @@
+<package format="3">
+<name>morpho_graph_cpp</name>
+<version>0.1.0</version>
+<description>Pure C++17 metric kinematic graph builder for Morpho-V2</description>
+<maintainer email="paratechaitanya5@gmail.com">Chaitanya Parate</maintainer>
+<license>MIT</license>
+<buildtool_depend>ament_cmake</buildtool_depend>
+<test_depend>ament_cmake_gtest</test_depend>
+<export>
+<build_type>ament_cmake</build_type>
+</export>
+</package>
