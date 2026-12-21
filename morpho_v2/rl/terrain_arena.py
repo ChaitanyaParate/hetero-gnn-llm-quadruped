@@ -468,7 +468,7 @@ def build_arena_from_mj_model(
                     continue
             pts = np.array([x, y], dtype=np.float32)[None, :] + stencil
             zs = _walk_z(pts)
-            if float(np.max(zs) - np.min(zs)) > 0.30:
+            if float(np.max(zs) - np.min(zs)) > 0.52:
                 continue
             cell = [float(x), float(y), float(np.max(zs))]
             spawn_pts.append(cell)

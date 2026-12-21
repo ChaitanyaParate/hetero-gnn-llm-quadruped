@@ -2,6 +2,7 @@
 
 #include <mujoco/mujoco.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/imu.hpp"
@@ -43,17 +45,20 @@ class MujocoSimNode : public rclcpp::Node {
   void init_lidar_rays();
   void publish_static_tf();
   void physics_loop();
+  void viewer_loop();
   void publish_state();
   void publish_lidar();
   void on_joint_targets(const std_msgs::msg::Float64MultiArray::SharedPtr msg);
 
-  // MuJoCo handles (d_ is exclusive to physics_thread_; d_lidar_ to lidar_timer_)
+  // MuJoCo handles (each thread exclusively owns its own mjData)
   mjModel* m_ = nullptr;
   mjData* d_ = nullptr;
   mjData* d_lidar_ = nullptr;
+  mjData* d_vis_ = nullptr;
 
   int num_actuators_ = 0;
   int lidar_site_id_ = -1;
+  int base_body_id_ = 1;
 
   std::vector<std::string> joint_names_;
   std::vector<int> act_qpos_adr_;
@@ -68,14 +73,18 @@ class MujocoSimNode : public rclcpp::Node {
   double start_yaw_ = 0.0;
   double real_time_factor_ = 1.0;
   double watchdog_timeout_ms_ = 100.0;
-  int lidar_n_elev_ = 16;
-  int lidar_n_azim_ = 120;
+  int lidar_n_elev_ = 24;
+  int lidar_n_azim_ = 180;
   double lidar_cutoff_ = 12.0;
-  double lidar_rate_hz_ = 10.0;
+  double lidar_rate_hz_ = 15.0;
+  bool use_viewer_ = true;
+  bool enable_viewer_teleop_ = true;
 
-  // Dual-thread synchronization
+  // Multi-thread synchronization
   std::atomic<bool> running_{false};
+  std::atomic<int> pending_trip_{0};
   std::thread physics_thread_;
+  std::thread viewer_thread_;
 
   std::mutex state_mutex_;
   RobotStateSnapshot state_snap_;
@@ -98,6 +107,7 @@ class MujocoSimNode : public rclcpp::Node {
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr joint_target_sub_;
 
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;

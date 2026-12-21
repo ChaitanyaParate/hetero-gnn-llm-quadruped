@@ -98,3 +98,48 @@ TEST(RollingElevationMapTest, RollingShiftPreservesBlindSpotMemory) {
   // Center cell ix=4 (lx=+0.15? no: -0.45 + 3*0.15 = 0.0 -> ix=3), iy=3 -> world (0.30, 0.0)
   EXPECT_NEAR(scan[3 * 7 + 3], -0.12f, 1e-3f);
 }
+
+TEST(RollingElevationMapTest, EightStepStaircaseNeverMarkedObstacle) {
+  RollingElevationMap map(35, 0.15f, 3);
+  std::vector<Eigen::Vector3f> pts;
+
+  for (float x = -1.0f; x <= 2.95f; x += 0.05f) {
+    for (float y = -1.6f; y <= 1.6f; y += 0.05f) {
+      if (std::abs(y) >= 1.2f) {
+        // Flanking stairwell guard walls
+        pts.emplace_back(x, y, 1.20f);
+      } else if (x >= 0.45f && x < 2.85f) {
+        // Simulate a 1-cell LiDAR ring gap on step 2 (x in [0.75, 0.90))
+        if (x >= 0.75f && x < 0.89f) continue;
+        const int step = static_cast<int>((x - 0.45f) / 0.30f) + 1;
+        pts.emplace_back(x, y, 0.14f * static_cast<float>(step));
+      } else {
+        pts.emplace_back(x, y, 0.0f);
+      }
+    }
+  }
+
+  map.update_points(pts, 0.0f, 0.0f, 0.56f);
+
+  int stair_cells = 0;
+  int false_obs_on_stairs = 0;
+  int wall_obs = 0;
+
+  for (int gx = 0; gx < map.grid_size(); ++gx) {
+    for (int gy = 0; gy < map.grid_size(); ++gy) {
+      const Eigen::Vector2f wxy = map.grid_to_world(gx, gy);
+      const CellClass cls = map.class_at(gx, gy);
+      if (wxy.x() >= 0.45f && wxy.x() <= 2.55f && std::abs(wxy.y()) <= 1.0f) {
+        if (cls == CellClass::Stair) ++stair_cells;
+        if (cls == CellClass::Obstacle) ++false_obs_on_stairs;
+      }
+      if (std::abs(wxy.y()) >= 1.25f && cls == CellClass::Obstacle) {
+        ++wall_obs;
+      }
+    }
+  }
+
+  EXPECT_EQ(false_obs_on_stairs, 0);
+  EXPECT_GT(stair_cells, 0);
+  EXPECT_GT(wall_obs, 0);
+}

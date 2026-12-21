@@ -15,6 +15,9 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GLFW3 REQUIRED glfw3)
+find_package(OpenGL REQUIRED)
 
 # Locate MuJoCo 4.1.0 C headers & shared library inside the project .venv
 set(MORPHO_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../..")
@@ -30,6 +33,7 @@ add_executable(mujoco_sim_node
 target_include_directories(mujoco_sim_node PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${MUJOCO_INCLUDE_DIR}
+  ${GLFW3_INCLUDE_DIRS}
 )
 
 target_compile_definitions(mujoco_sim_node PRIVATE
@@ -50,6 +54,8 @@ target_link_libraries(mujoco_sim_node
   ${MUJOCO_LIB}
   Eigen3::Eigen
   Threads::Threads
+  ${GLFW3_LIBRARIES}
+  OpenGL::GL
 )
 
 set_target_properties(mujoco_sim_node PROPERTIES

@@ -106,22 +106,29 @@ void RollingElevationMap::update_points(const std::vector<Eigen::Vector3f>& worl
     }
   }
 
-  // 2. Downsample 3x3 fine blocks -> 35x35 coarse grid (max finite value per block)
+  // 2. Downsample 3x3 fine blocks -> 35x35 coarse grid using median (prevents stair-edge smearing)
+  std::array<float, 9> blk_vals{};
   for (int gx = 0; gx < g_sz; ++gx) {
     for (int gy = 0; gy < g_sz; ++gy) {
-      float block_max = neg_inf;
+      size_t count = 0;
       for (int ox = 0; ox < fine_factor_; ++ox) {
         const int fx = gx * fine_factor_ + ox;
         for (int oy = 0; oy < fine_factor_; ++oy) {
           const int fy = gy * fine_factor_ + oy;
           const float v = fine_z_map_[static_cast<size_t>(fx * f_sz + fy)];
-          if (std::isfinite(v) && v > block_max) {
-            block_max = v;
+          if (std::isfinite(v) && count < blk_vals.size()) {
+            blk_vals[count++] = v;
           }
         }
       }
-      z_map_[static_cast<size_t>(gx * g_sz + gy)] =
-          std::isfinite(block_max) ? block_max : nan;
+      if (count > 0) {
+        std::sort(blk_vals.begin(), blk_vals.begin() + static_cast<std::ptrdiff_t>(count));
+        const size_t mid = count / 2;
+        z_map_[static_cast<size_t>(gx * g_sz + gy)] =
+            (count % 2 == 1) ? blk_vals[mid] : 0.5f * (blk_vals[mid - 1] + blk_vals[mid]);
+      } else {
+        z_map_[static_cast<size_t>(gx * g_sz + gy)] = nan;
+      }
     }
   }
 
@@ -157,56 +164,20 @@ void RollingElevationMap::update_points(const std::vector<Eigen::Vector3f>& worl
 
 void RollingElevationMap::classify_traversability() {
   const int g_sz = grid_size_;
-  const float pos_inf = std::numeric_limits<float>::infinity();
   std::fill(cls_map_.begin(), cls_map_.end(), CellClass::Unknown);
 
-  // 1. Compute 8-neighbor minimum height to detect local step risers
-  std::vector<float> local_step(static_cast<size_t>(g_sz * g_sz), 0.0f);
-  for (int gx = 0; gx < g_sz; ++gx) {
-    for (int gy = 0; gy < g_sz; ++gy) {
-      const float zc = z_map_[static_cast<size_t>(gx * g_sz + gy)];
-      if (!std::isfinite(zc)) {
-        continue;
-      }
-      float nb_min = pos_inf;
-      for (int dx = -1; dx <= 1; ++dx) {
-        for (int dy = -1; dy <= 1; ++dy) {
-          if (dx == 0 && dy == 0) {
-            continue;
-          }
-          const int nx = gx + dx;
-          const int ny = gy + dy;
-          if (nx >= 0 && nx < g_sz && ny >= 0 && ny < g_sz) {
-            const float zn = z_map_[static_cast<size_t>(nx * g_sz + ny)];
-            if (std::isfinite(zn) && zn < nb_min) {
-              nb_min = zn;
-            }
-          }
-        }
-      }
-      if (std::isfinite(nb_min)) {
-        local_step[static_cast<size_t>(gx * g_sz + gy)] = std::max(0.0f, zc - nb_min);
-      }
-    }
-  }
-
-  // 2. 4-connected BFS reachability from robot center allowing steps <= 0.22 m
+  // 1. Gap-tolerant 4-connected BFS reachability from robot footprint patch
+  //    Direct neighbor: |dz| <= 0.24 m | Bridge 1 NaN ring gap: |dz| <= 0.26 m
   std::vector<uint8_t> visited(static_cast<size_t>(g_sz * g_sz), 0);
   std::queue<std::pair<int, int>> q;
 
   const int c = half_;
-  const size_t c_idx = static_cast<size_t>(c * g_sz + c);
-  if (std::isfinite(z_map_[c_idx]) && std::abs(z_map_[c_idx] - z_support_) <= 0.30f) {
-    visited[c_idx] = 1;
-    q.emplace(c, c);
-  } else {
-    for (int rx = std::max(0, c - 2); rx <= std::min(g_sz - 1, c + 2); ++rx) {
-      for (int ry = std::max(0, c - 2); ry <= std::min(g_sz - 1, c + 2); ++ry) {
-        const size_t r_idx = static_cast<size_t>(rx * g_sz + ry);
-        if (std::isfinite(z_map_[r_idx]) && std::abs(z_map_[r_idx] - z_support_) <= 0.25f) {
-          visited[r_idx] = 1;
-          q.emplace(rx, ry);
-        }
+  for (int rx = std::max(0, c - 2); rx <= std::min(g_sz - 1, c + 2); ++rx) {
+    for (int ry = std::max(0, c - 2); ry <= std::min(g_sz - 1, c + 2); ++ry) {
+      const size_t r_idx = static_cast<size_t>(rx * g_sz + ry);
+      if (std::isfinite(z_map_[r_idx]) && std::abs(z_map_[r_idx] - z_support_) <= 0.28f) {
+        visited[r_idx] = 1;
+        q.emplace(rx, ry);
       }
     }
   }
@@ -223,31 +194,60 @@ void RollingElevationMap::classify_traversability() {
         continue;
       }
       const size_t n_idx = static_cast<size_t>(nx * g_sz + ny);
-      if (visited[n_idx] || !std::isfinite(z_map_[n_idx])) {
-        continue;
-      }
-      if (std::abs(z_map_[n_idx] - zc) <= 0.22f) {
-        visited[n_idx] = 1;
-        q.emplace(nx, ny);
+      if (std::isfinite(z_map_[n_idx])) {
+        if (!visited[n_idx] && std::abs(z_map_[n_idx] - zc) <= 0.24f) {
+          visited[n_idx] = 1;
+          q.emplace(nx, ny);
+        }
+      } else {
+        // Bridge across a 1-cell NaN LiDAR ring gap
+        const int nx2 = cx + 2 * dx;
+        const int ny2 = cy + 2 * dy;
+        if (nx2 >= 0 && nx2 < g_sz && ny2 >= 0 && ny2 < g_sz) {
+          const size_t n2_idx = static_cast<size_t>(nx2 * g_sz + ny2);
+          if (std::isfinite(z_map_[n2_idx]) && !visited[n2_idx] &&
+              std::abs(z_map_[n2_idx] - zc) <= 0.26f) {
+            visited[n2_idx] = 1;
+            q.emplace(nx2, ny2);
+          }
+        }
       }
     }
   }
 
-  // 3. Assign Flat / Stair / Obstacle classes
-  for (size_t i = 0; i < cls_map_.size(); ++i) {
-    const float zv = z_map_[i];
-    if (!std::isfinite(zv)) {
-      continue;
-    }
-    const float step = local_step[i];
-    const bool is_visited = (visited[i] != 0);
-
-    if (is_visited) {
-      cls_map_[i] = (step > 0.06f && step <= 0.22f) ? CellClass::Stair : CellClass::Flat;
-    }
-    const bool is_obs = (!is_visited && zv > z_support_ + 0.25f) || (step > 0.25f);
-    if (is_obs) {
-      cls_map_[i] = CellClass::Obstacle;
+  // 2. Assign Flat / Stair / Obstacle classes
+  //    Visited climbable cells are NEVER overridden as Obstacle.
+  for (int gx = 0; gx < g_sz; ++gx) {
+    for (int gy = 0; gy < g_sz; ++gy) {
+      const size_t idx = static_cast<size_t>(gx * g_sz + gy);
+      const float zv = z_map_[idx];
+      if (!std::isfinite(zv)) {
+        continue;
+      }
+      if (visited[idx] != 0) {
+        float max_step = 0.0f;
+        for (const auto& [dx, dy] : kDirs) {
+          for (int step_k = 1; step_k <= 2; ++step_k) {
+            const int nx = gx + step_k * dx;
+            const int ny = gy + step_k * dy;
+            if (nx < 0 || nx >= g_sz || ny < 0 || ny >= g_sz) {
+              break;
+            }
+            const size_t n_idx = static_cast<size_t>(nx * g_sz + ny);
+            if (std::isfinite(z_map_[n_idx])) {
+              if (visited[n_idx] != 0) {
+                max_step = std::max(max_step, std::abs(zv - z_map_[n_idx]));
+              }
+              break;
+            }
+          }
+        }
+        cls_map_[idx] = (max_step > 0.055f) ? CellClass::Stair : CellClass::Flat;
+      } else if (zv > z_support_ + 0.25f) {
+        cls_map_[idx] = CellClass::Obstacle;
+      } else {
+        cls_map_[idx] = CellClass::Flat;
+      }
     }
   }
 }
@@ -281,11 +281,34 @@ std::vector<float> RollingElevationMap::extract_heightscan(float robot_x,
           if (std::isfinite(fval)) {
             z_sampled = fval;
           } else {
-            const int gx = fx / fine_factor_;
-            const int gy = fy / fine_factor_;
-            const float cval = z_map_[static_cast<size_t>(gx * grid_size_ + gy)];
-            if (std::isfinite(cval)) {
-              z_sampled = cval;
+            // Fill LiDAR ring micro-gaps using 3x3 fine-cell median before coarse fallback
+            std::array<float, 9> nb_vals{};
+            size_t nb_count = 0;
+            for (int ox = -1; ox <= 1; ++ox) {
+              const int nfx = fx + ox;
+              if (nfx < 0 || nfx >= fine_size_) continue;
+              for (int oy = -1; oy <= 1; ++oy) {
+                const int nfy = fy + oy;
+                if (nfy < 0 || nfy >= fine_size_) continue;
+                const float nv = fine_z_map_[static_cast<size_t>(nfx * fine_size_ + nfy)];
+                if (std::isfinite(nv) && nb_count < nb_vals.size()) {
+                  nb_vals[nb_count++] = nv;
+                }
+              }
+            }
+            if (nb_count > 0) {
+              std::sort(nb_vals.begin(), nb_vals.begin() + static_cast<std::ptrdiff_t>(nb_count));
+              const size_t mid = nb_count / 2;
+              z_sampled = (nb_count % 2 == 1)
+                              ? nb_vals[mid]
+                              : 0.5f * (nb_vals[mid - 1] + nb_vals[mid]);
+            } else {
+              const int gx = fx / fine_factor_;
+              const int gy = fy / fine_factor_;
+              const float cval = z_map_[static_cast<size_t>(gx * grid_size_ + gy)];
+              if (std::isfinite(cval)) {
+                z_sampled = cval;
+              }
             }
           }
         }

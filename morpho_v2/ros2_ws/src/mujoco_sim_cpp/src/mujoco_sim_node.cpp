@@ -1,8 +1,11 @@
 #include "mujoco_sim_cpp/mujoco_sim_node.hpp"
 
+#include <GLFW/glfw3.h>
+
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -18,6 +21,93 @@ constexpr double kLidarMinRange = 0.22;
 constexpr double kLidarElevMaxDeg = 15.0;
 constexpr double kLidarElevMinDeg = -65.0;
 
+struct ViewerUiState {
+  const mjModel* m = nullptr;
+  mjvCamera* cam = nullptr;
+  int base_body_id = 1;
+  bool left_down = false;
+  bool right_down = false;
+  bool mid_down = false;
+  bool teleop_enabled = true;
+  double speed_scale = 1.0;
+  std::atomic<int>* pending_trip = nullptr;
+  double last_x = 0.0;
+  double last_y = 0.0;
+};
+
+void reset_tracking_camera(mjvCamera* cam, int base_body_id) {
+  mjv_defaultCamera(cam);
+  cam->type = mjCAMERA_TRACKING;
+  cam->trackbodyid = base_body_id;
+  cam->distance = 3.2;
+  cam->elevation = -22.0;
+  cam->azimuth = 135.0;
+}
+
+void mouse_button_cb(GLFWwindow* win, int button, int act, int mods) {
+  (void)mods;
+  auto* ui = static_cast<ViewerUiState*>(glfwGetWindowUserPointer(win));
+  if (!ui) return;
+  const bool pressed = (act == GLFW_PRESS);
+  if (button == GLFW_MOUSE_BUTTON_LEFT) ui->left_down = pressed;
+  if (button == GLFW_MOUSE_BUTTON_RIGHT) ui->right_down = pressed;
+  if (button == GLFW_MOUSE_BUTTON_MIDDLE) ui->mid_down = pressed;
+  glfwGetCursorPos(win, &ui->last_x, &ui->last_y);
+}
+
+void cursor_pos_cb(GLFWwindow* win, double xpos, double ypos) {
+  auto* ui = static_cast<ViewerUiState*>(glfwGetWindowUserPointer(win));
+  if (!ui || (!ui->left_down && !ui->right_down && !ui->mid_down)) return;
+  const double dx = xpos - ui->last_x;
+  const double dy = ypos - ui->last_y;
+  ui->last_x = xpos;
+  ui->last_y = ypos;
+
+  int width = 0;
+  int height = 0;
+  glfwGetWindowSize(win, &width, &height);
+  if (height <= 0) return;
+
+  mjtMouse action = mjMOUSE_ROTATE_H;
+  if (ui->right_down) {
+    action = mjMOUSE_MOVE_H;
+  } else if (ui->mid_down) {
+    action = mjMOUSE_ZOOM;
+  }
+  mjv_moveCamera(ui->m, action, dx / height, dy / height, ui->cam);
+}
+
+void scroll_cb(GLFWwindow* win, double xoffset, double yoffset) {
+  (void)xoffset;
+  auto* ui = static_cast<ViewerUiState*>(glfwGetWindowUserPointer(win));
+  if (!ui) return;
+  mjv_moveCamera(ui->m, mjMOUSE_ZOOM, 0.0, -0.05 * yoffset, ui->cam);
+}
+
+void key_cb(GLFWwindow* win, int key, int scancode, int act, int mods) {
+  (void)scancode;
+  (void)mods;
+  auto* ui = static_cast<ViewerUiState*>(glfwGetWindowUserPointer(win));
+  if (!ui) return;
+  if (act == GLFW_PRESS && key == GLFW_KEY_R) {
+    reset_tracking_camera(ui->cam, ui->base_body_id);
+  } else if (act == GLFW_PRESS && key == GLFW_KEY_T) {
+    ui->teleop_enabled = !ui->teleop_enabled;
+  } else if (act == GLFW_PRESS && key == GLFW_KEY_P) {
+    if (ui->pending_trip) {
+      ui->pending_trip->fetch_add(1, std::memory_order_relaxed);
+    }
+  } else if (
+      (act == GLFW_PRESS || act == GLFW_REPEAT) &&
+      (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD)) {
+    ui->speed_scale = std::clamp(ui->speed_scale + 0.1, 0.4, 1.5);
+  } else if (
+      (act == GLFW_PRESS || act == GLFW_REPEAT) &&
+      (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT)) {
+    ui->speed_scale = std::clamp(ui->speed_scale - 0.1, 0.4, 1.5);
+  }
+}
+
 }  // namespace
 
 MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
@@ -32,10 +122,12 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   start_yaw_ = this->declare_parameter<double>("start_yaw", 0.0);
   real_time_factor_ = this->declare_parameter<double>("real_time_factor", 1.0);
   watchdog_timeout_ms_ = this->declare_parameter<double>("watchdog_timeout_ms", 100.0);
-  lidar_n_elev_ = this->declare_parameter<int>("lidar_n_elev", 16);
-  lidar_n_azim_ = this->declare_parameter<int>("lidar_n_azim", 120);
+  lidar_n_elev_ = this->declare_parameter<int>("lidar_n_elev", 24);
+  lidar_n_azim_ = this->declare_parameter<int>("lidar_n_azim", 180);
   lidar_cutoff_ = this->declare_parameter<double>("lidar_cutoff", 12.0);
-  lidar_rate_hz_ = this->declare_parameter<double>("lidar_rate_hz", 10.0);
+  lidar_rate_hz_ = this->declare_parameter<double>("lidar_rate_hz", 15.0);
+  use_viewer_ = this->declare_parameter<bool>("use_viewer", true);
+  enable_viewer_teleop_ = this->declare_parameter<bool>("enable_viewer_teleop", true);
 
   init_mujoco();
   init_lidar_rays();
@@ -45,6 +137,7 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/odom", 10);
   imu_pub_ = this->create_publisher<sensor_msgs::msg::Imu>("/imu", 10);
   lidar_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar/points", 10);
+  cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
 
   joint_target_sub_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
       "/joint_targets",
@@ -56,7 +149,7 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   publish_static_tf();
 
   state_timer_ = this->create_wall_timer(
-      std::chrono::milliseconds(10),
+      std::chrono::milliseconds(5),
       std::bind(&MujocoSimNode::publish_state, this));
 
   const auto lidar_period = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -68,6 +161,9 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   last_cmd_time_ = std::chrono::steady_clock::now();
   running_.store(true);
   physics_thread_ = std::thread(&MujocoSimNode::physics_loop, this);
+  if (use_viewer_) {
+    viewer_thread_ = std::thread(&MujocoSimNode::viewer_loop, this);
+  }
 
   RCLCPP_INFO(
       this->get_logger(),
@@ -85,6 +181,13 @@ MujocoSimNode::~MujocoSimNode() {
   running_.store(false);
   if (physics_thread_.joinable()) {
     physics_thread_.join();
+  }
+  if (viewer_thread_.joinable()) {
+    viewer_thread_.join();
+  }
+  if (d_vis_) {
+    mj_deleteData(d_vis_);
+    d_vis_ = nullptr;
   }
   if (d_lidar_) {
     mj_deleteData(d_lidar_);
@@ -109,8 +212,14 @@ void MujocoSimNode::init_mujoco() {
 
   d_ = mj_makeData(m_);
   d_lidar_ = mj_makeData(m_);
-  if (!d_ || !d_lidar_) {
+  d_vis_ = mj_makeData(m_);
+  if (!d_ || !d_lidar_ || !d_vis_) {
     throw std::runtime_error("mj_makeData failed");
+  }
+
+  base_body_id_ = mj_name2id(m_, mjOBJ_BODY, "base");
+  if (base_body_id_ < 0) {
+    base_body_id_ = 1;
   }
 
   if (m_->nkey > 0) {
@@ -243,6 +352,10 @@ void MujocoSimNode::physics_loop() {
       std::chrono::duration<double>(dt_sec));
 
   auto next_tick = std::chrono::steady_clock::now();
+  int trip_steps_left = 0;
+  int trip_leg = 0;
+  int next_trip_leg = 0;
+  std::array<double, 3> trip_hold_q = {0.0, 0.0, 0.0};
 
   while (running_.load(std::memory_order_relaxed)) {
     const auto now = std::chrono::steady_clock::now();
@@ -265,6 +378,32 @@ void MujocoSimNode::physics_loop() {
         }
         std::copy(q_nom_.begin(), q_nom_.end(), d_->ctrl);
       }
+    }
+
+    // Optional live stair-trip test perturbation (hotkey P in MuJoCo viewer)
+    if (pending_trip_.exchange(0, std::memory_order_relaxed) > 0 &&
+        num_actuators_ >= 12 && m_->nv >= 6) {
+      trip_leg = next_trip_leg;
+      next_trip_leg = (next_trip_leg + 1) % 4;
+      for (int k = 0; k < 3; ++k) {
+        const size_t idx = static_cast<size_t>(3 * trip_leg + k);
+        trip_hold_q[static_cast<size_t>(k)] = d_->qpos[act_qpos_adr_[idx]];
+      }
+      // Pull HFE slightly back to simulate hooking a stair riser
+      trip_hold_q[1] += (trip_leg < 2) ? -0.22 : 0.22;
+      trip_steps_left = 75;  // 0.15 s at 500 Hz
+      d_->qvel[3] += (trip_leg % 2 == 0) ? 1.2 : -1.2;  // Roll toward tripped leg
+      d_->qvel[4] += 1.5;  // Forward nose-dive pitch impulse
+      RCLCPP_WARN(
+          this->get_logger(),
+          "Applied live stair-trip to leg %d (0.15 s snag + pitch/roll kick)",
+          trip_leg);
+    }
+    if (trip_steps_left > 0) {
+      for (int k = 0; k < 3; ++k) {
+        d_->ctrl[3 * trip_leg + k] = trip_hold_q[static_cast<size_t>(k)];
+      }
+      --trip_steps_left;
     }
 
     // 2. Step native MuJoCo <position> physics
@@ -291,6 +430,221 @@ void MujocoSimNode::physics_loop() {
     }
     std::this_thread::sleep_until(next_tick);
   }
+}
+
+void MujocoSimNode::viewer_loop() {
+  if (!glfwInit()) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "glfwInit() failed; continuing headless without MuJoCo viewer window.");
+    return;
+  }
+
+  GLFWwindow* window =
+      glfwCreateWindow(1280, 720, "Morpho-V2 MuJoCo Viewer (ROS 2)", nullptr, nullptr);
+  if (!window) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "glfwCreateWindow() failed; continuing headless without MuJoCo viewer window.");
+    glfwTerminate();
+    return;
+  }
+
+  glfwMakeContextCurrent(window);
+  glfwSwapInterval(1);
+
+  mjvCamera cam;
+  mjvOption opt;
+  mjvScene scn;
+  mjrContext con;
+
+  reset_tracking_camera(&cam, base_body_id_);
+  mjv_defaultOption(&opt);
+  mjv_defaultScene(&scn);
+  mjr_defaultContext(&con);
+  mjv_makeScene(m_, &scn, 4000);
+  mjr_makeContext(m_, &con, mjFONTSCALE_150);
+
+  ViewerUiState ui;
+  ui.m = m_;
+  ui.cam = &cam;
+  ui.base_body_id = base_body_id_;
+  ui.teleop_enabled = enable_viewer_teleop_;
+  ui.speed_scale = 1.0;
+  ui.pending_trip = &pending_trip_;
+
+  glfwSetWindowUserPointer(window, &ui);
+  glfwSetMouseButtonCallback(window, mouse_button_cb);
+  glfwSetCursorPosCallback(window, cursor_pos_cb);
+  glfwSetScrollCallback(window, scroll_cb);
+  glfwSetKeyCallback(window, key_cb);
+
+  RCLCPP_INFO(
+      this->get_logger(),
+      "MuJoCo 3D Viewer ready | Hold-to-drive: WASD/Arrows=Move/Turn, Q/E=Strafe, "
+      "Shift=Turbo, Ctrl=Slow, +/-=Speed, Space=Stop, P=Trip, T=Toggle teleop, R=Reset cam");
+
+  const auto frame_dur = std::chrono::milliseconds(33);  // ~30 Hz
+  auto next_frame = std::chrono::steady_clock::now();
+  bool teleop_was_active = false;
+
+  while (running_.load(std::memory_order_relaxed) && !glfwWindowShouldClose(window)) {
+    glfwPollEvents();
+    if (glfwWindowShouldClose(window)) {
+      if (teleop_was_active) {
+        cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+        teleop_was_active = false;
+      }
+      break;
+    }
+
+    // Sample simultaneous key states for hold-to-drive multi-key-chord teleop
+    const bool focused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE);
+    const bool fwd =
+        (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS);
+    const bool back =
+        (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS);
+    const bool turn_l =
+        (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS);
+    const bool turn_r =
+        (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS);
+    const bool strafe_l = (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS);
+    const bool strafe_r = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS);
+    const bool stop_key = (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS);
+    const bool turbo =
+        (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+    const bool slow =
+        (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) ||
+        (glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS);
+
+    const bool any_drive_key =
+        fwd || back || turn_l || turn_r || strafe_l || strafe_r || stop_key;
+    double vx = 0.0;
+    double vy = 0.0;
+    double vw = 0.0;
+
+    if (ui.teleop_enabled && focused && any_drive_key) {
+      if (!stop_key) {
+        const double mode_mult = turbo ? 1.35 : (slow ? 0.55 : 1.0);
+        const double mult = ui.speed_scale * mode_mult;
+        vx = std::clamp(
+            (fwd ? 0.60 * mult : 0.0) - (back ? 0.40 * mult : 0.0), -0.55, 0.90);
+        vy = std::clamp(
+            ((strafe_l ? 1.0 : 0.0) - (strafe_r ? 1.0 : 0.0)) * 0.35 * mult, -0.45, 0.45);
+        vw = std::clamp(
+            ((turn_l ? 1.0 : 0.0) - (turn_r ? 1.0 : 0.0)) * 0.70 * mult, -0.95, 0.95);
+      }
+      geometry_msgs::msg::Twist cmd_msg;
+      cmd_msg.linear.x = vx;
+      cmd_msg.linear.y = vy;
+      cmd_msg.angular.z = vw;
+      cmd_vel_pub_->publish(cmd_msg);
+      teleop_was_active = true;
+    } else if (teleop_was_active) {
+      // Publish zero once on release, focus loss, or toggle-off so external /cmd_vel publishers aren't fought
+      cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+      teleop_was_active = false;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      std::copy(state_snap_.qpos.begin(), state_snap_.qpos.end(), d_vis_->qpos);
+    }
+    mj_kinematics(m_, d_vis_);
+    mj_comPos(m_, d_vis_);
+    mj_camlight(m_, d_vis_);
+
+    int fb_w = 0;
+    int fb_h = 0;
+    glfwGetFramebufferSize(window, &fb_w, &fb_h);
+    const mjrRect viewport = {0, 0, fb_w, fb_h};
+
+    mjv_updateScene(m_, d_vis_, &opt, nullptr, &cam, mjCAT_ALL, &scn);
+    mjr_render(viewport, &scn, &con);
+
+    // On-screen teleop HUD overlay
+    std::string active_keys;
+    auto append_key = [&active_keys](const char* label) {
+      if (!active_keys.empty()) active_keys += '+';
+      active_keys += label;
+    };
+    if (ui.teleop_enabled && focused && any_drive_key) {
+      if (stop_key) {
+        active_keys = "STOP";
+      } else {
+        if (fwd) append_key("W");
+        if (back) append_key("S");
+        if (turn_l) append_key("A");
+        if (turn_r) append_key("D");
+        if (strafe_l) append_key("Q");
+        if (strafe_r) append_key("E");
+        if (turbo) {
+          append_key("SHIFT");
+        } else if (slow) {
+          append_key("CTRL");
+        }
+      }
+    } else {
+      active_keys = "IDLE";
+    }
+
+    const char* mode_str = turbo ? "TURBO" : (slow ? "SLOW" : "NORM");
+    const char* teleop_str = !ui.teleop_enabled ? "OFF (T)" : (focused ? "ON" : "UNFOCUSED");
+    const double base_z = (m_->nq >= 3) ? d_vis_->qpos[2] : 0.0;
+
+    char overlay_left[512];
+    char overlay_right[512];
+    std::snprintf(
+        overlay_left,
+        sizeof(overlay_left),
+        "Teleop\n"
+        "Keys\n"
+        "Cmd (vx, vy, vw)\n"
+        "Speed\n"
+        "Base Z\n"
+        "Controls");
+    std::snprintf(
+        overlay_right,
+        sizeof(overlay_right),
+        "%s\n"
+        "%s\n"
+        "(%+.2f, %+.2f, %+.2f)\n"
+        "%.1fx [%s] (+/-)\n"
+        "%.2f m\n"
+        "Hold WASD/Arrows, Q/E, Shift/Ctrl, Space, P=Trip, T, R",
+        teleop_str,
+        active_keys.c_str(),
+        vx,
+        vy,
+        vw,
+        ui.speed_scale,
+        mode_str,
+        base_z);
+    mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, overlay_left, overlay_right, &con);
+
+    glfwSwapBuffers(window);
+
+    next_frame += frame_dur;
+    const auto now = std::chrono::steady_clock::now();
+    if (now > next_frame + frame_dur) {
+      next_frame = now;
+    }
+    std::this_thread::sleep_until(next_frame);
+  }
+
+  if (teleop_was_active) {
+    cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+  }
+
+  mjv_freeScene(&scn);
+  mjr_freeContext(&con);
+  glfwDestroyWindow(window);
+  glfwTerminate();
 }
 
 void MujocoSimNode::publish_state() {

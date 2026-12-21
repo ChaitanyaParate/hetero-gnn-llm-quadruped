@@ -57,6 +57,25 @@ def yaw_to_quat(yaw: jax.Array) -> jax.Array:
     return jnp.array([jnp.cos(half), 0.0, 0.0, jnp.sin(half)], dtype=jnp.float32)
 
 
+def euler_xyz_to_quat(
+    roll: jax.Array, pitch: jax.Array, yaw: jax.Array
+) -> jax.Array:
+    """Convert [roll, pitch, yaw] (rad) to unit MuJoCo quaternion [w, x, y, z]."""
+    cr, sr = jnp.cos(0.5 * roll), jnp.sin(0.5 * roll)
+    cp, sp = jnp.cos(0.5 * pitch), jnp.sin(0.5 * pitch)
+    cy, sy = jnp.cos(0.5 * yaw), jnp.sin(0.5 * yaw)
+    q = jnp.array(
+        [
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        ],
+        dtype=jnp.float32,
+    )
+    return q / jnp.maximum(jnp.linalg.norm(q), 1.0e-8)
+
+
 def quat_to_euler_xyz(q: jax.Array) -> jax.Array:
     """Convert MuJoCo quaternion [w, x, y, z] to [roll, pitch, yaw] in radians."""
     w, x, y, z = q[0], q[1], q[2], q[3]
@@ -152,6 +171,34 @@ class EnvConfig:
     w_stand_still: float = -1.5
     w_feet_slip: float = -0.25
 
+    # Heading-lock command mode (eliminates stair-tread yaw-escape reward hack)
+    enable_heading_cmd: bool = False
+    heading_kp: float = 1.8
+    ang_vel_sigma_sq: float = 0.25
+    w_heading_err: float = 0.0
+
+    # ROSpug-style structured (vx, vy, vw) command sampling & decoupled velocity rewards
+    use_rospug_cmd_sampling: bool = False
+    use_decoupled_vel_rewards: bool = False
+    w_track_vx: float = 3.5
+    w_track_vy: float = 1.5
+    w_vy_drift_l1: float = 0.0
+    w_yaw_drift_l1: float = 0.0
+    straight_ang_vel_sigma_sq: float = 0.02
+    turn_ang_vel_sigma_sq: float = 0.08
+    lin_vel_axis_sigma_sq: float = 0.12
+
+    # Stair-trip & stumble-saving reflex training
+    enable_trip_spawns: bool = False
+    trip_spawn_prob: float = 0.25
+    trip_spawn_max_tilt_rad: float = 0.56  # ~32 deg roll & pitch
+    trip_spawn_max_ang_vel: float = 1.5  # rad/s roll/pitch kick at spawn
+    enable_leg_trips: bool = False
+    trip_interval_range: Tuple[int, int] = (100, 220)  # 2.0-4.4 s at 50 Hz
+    trip_hold_steps_range: Tuple[int, int] = (4, 10)  # 0.08-0.20 s single-leg snag
+    w_alive: float = 0.0
+    w_fall_penalty: float = 0.0
+
 
 @struct.dataclass
 class EnvState:
@@ -184,6 +231,12 @@ class EnvState:
     lidar_z_bias: jax.Array
     lidar_xy_jitter: jax.Array
     ep_track_sum: jax.Array
+    target_yaw: jax.Array
+    use_heading_lock: jax.Array
+    trip_steps_left: jax.Array
+    trip_leg_idx: jax.Array
+    trip_hold_q: jax.Array
+    next_trip_step: jax.Array
     rng: jax.Array
     metrics: Dict[str, jax.Array]
 
@@ -407,6 +460,68 @@ class AnymalEnv:
         )
 
     def _sample_command(self, rng: jax.Array) -> jax.Array:
+        if self.cfg.use_rospug_cmd_sampling:
+            # Structured 5-mode omnidirectional (vx, vy, vw) sampling adapted from ROSpug:
+            #   10% stand | 40% straight (35% fwd, 5% bwd) | 25% arcs |
+            #   15% crab/strafe | 10% omni (50% pure stop-and-pivot)
+            (
+                k_mode, k_piv, k_sgn, k_vx_f, k_vx_b,
+                k_arc_v, k_arc_w, k_cr_v, k_cr_y, k_om_v, k_om_y, k_om_w, k_pv_w,
+            ) = jax.random.split(rng, 13)
+            u = jax.random.uniform(k_mode, ())
+            sign_s = jnp.where(jax.random.uniform(k_sgn, ()) < 0.5, -1.0, 1.0)
+
+            # Mode 0: Straight line (exact vy=0, vw=0) — fastest speeds only when straight
+            k_bwd_flag, k_bwd_val = jax.random.split(k_vx_b, 2)
+            is_bwd = jax.random.uniform(k_bwd_flag, ()) < 0.125  # 5% of total
+            vx_fwd = jax.random.uniform(k_vx_f, (), minval=0.30, maxval=1.00)
+            vx_bwd = jax.random.uniform(k_bwd_val, (), minval=-0.50, maxval=-0.20)
+            cmd_straight = jnp.array(
+                [jnp.where(is_bwd, vx_bwd, vx_fwd), 0.0, 0.0], dtype=jnp.float32
+            )
+
+            # Mode 1: Turning arcs (vy=0)
+            cmd_arc = jnp.array(
+                [
+                    jax.random.uniform(k_arc_v, (), minval=0.20, maxval=0.70),
+                    0.0,
+                    jax.random.uniform(k_arc_w, (), minval=-1.00, maxval=1.00),
+                ],
+                dtype=jnp.float32,
+            )
+
+            # Mode 2: Diagonal crabbing / lateral strafe (vw=0)
+            cmd_crab = jnp.array(
+                [
+                    jax.random.uniform(k_cr_v, (), minval=-0.30, maxval=0.55),
+                    jax.random.uniform(k_cr_y, (), minval=-0.50, maxval=0.50),
+                    0.0,
+                ],
+                dtype=jnp.float32,
+            )
+
+            # Mode 3: Omni + pure stop-and-pivot
+            cmd_omni = jnp.array(
+                [
+                    jax.random.uniform(k_om_v, (), minval=-0.25, maxval=0.50),
+                    jax.random.uniform(k_om_y, (), minval=-0.35, maxval=0.35),
+                    jax.random.uniform(k_om_w, (), minval=-0.80, maxval=0.80),
+                ],
+                dtype=jnp.float32,
+            )
+            cmd_pivot = jnp.array(
+                [0.0, 0.0, sign_s * jax.random.uniform(k_pv_w, (), minval=0.35, maxval=1.00)],
+                dtype=jnp.float32,
+            )
+            cmd_m3 = jnp.where(jax.random.uniform(k_piv, ()) < 0.50, cmd_pivot, cmd_omni)
+
+            cmd = cmd_m3
+            cmd = jnp.where(u < 0.90, cmd_crab, cmd)
+            cmd = jnp.where(u < 0.75, cmd_arc, cmd)
+            cmd = jnp.where(u < 0.50, cmd_straight, cmd)
+            cmd = jnp.where(u < self.cfg.stand_prob, jnp.zeros(3, dtype=jnp.float32), cmd)
+            return cmd
+
         rng, k_mode, k_vx, k_vy, k_wz, k_bwd, k_fwd, k_str, k_trn, k_sgn = jax.random.split(
             rng, 10
         )
@@ -613,7 +728,14 @@ class AnymalEnv:
             k_spawn,
             k_lbias,
             k_ljit,
-        ) = jax.random.split(rng, 12)
+            k_tflag,
+            k_trp,
+            k_tz,
+            k_tq,
+            k_tv,
+            k_tw,
+            k_tnext,
+        ) = jax.random.split(rng, 19)
 
         if self.cfg.enable_dr:
             dr_friction = jax.random.uniform(
@@ -712,13 +834,78 @@ class AnymalEnv:
 
         qpos = qpos.at[7:].set(self.q_nom + q_pert)
         qvel = jnp.zeros(self.mj_model.nv, dtype=jnp.float32)
+
+        if self.cfg.enable_trip_spawns:
+            is_trip_spawn = jax.random.uniform(k_tflag, ()) < self.cfg.trip_spawn_prob
+            k_tr, k_tp = jax.random.split(k_trp, 2)
+            t_roll = jax.random.uniform(
+                k_tr,
+                (),
+                minval=-self.cfg.trip_spawn_max_tilt_rad,
+                maxval=self.cfg.trip_spawn_max_tilt_rad,
+            )
+            t_pitch = jax.random.uniform(
+                k_tp,
+                (),
+                minval=-self.cfg.trip_spawn_max_tilt_rad,
+                maxval=self.cfg.trip_spawn_max_tilt_rad,
+            )
+            z_drop = jax.random.uniform(k_tz, (), minval=-0.08, maxval=0.04)
+            q_pert_trip = jax.random.uniform(k_tq, (12,), minval=-0.35, maxval=0.35)
+            k_vxy, k_vz = jax.random.split(k_tv, 2)
+            v_init = jnp.concatenate(
+                [
+                    jax.random.uniform(k_vxy, (2,), minval=-0.6, maxval=0.6),
+                    jax.random.uniform(k_vz, (1,), minval=-0.5, maxval=0.0),
+                ],
+                axis=0,
+            )
+            k_wxy, k_wz = jax.random.split(k_tw, 2)
+            w_init = jnp.concatenate(
+                [
+                    jax.random.uniform(
+                        k_wxy,
+                        (2,),
+                        minval=-self.cfg.trip_spawn_max_ang_vel,
+                        maxval=self.cfg.trip_spawn_max_ang_vel,
+                    ),
+                    jax.random.uniform(k_wz, (1,), minval=-0.5, maxval=0.5),
+                ],
+                axis=0,
+            )
+            t_qpos = (
+                qpos.at[2]
+                .add(z_drop)
+                .at[3:7]
+                .set(euler_xyz_to_quat(t_roll, t_pitch, yaw))
+                .at[7:]
+                .set(self.q_nom + q_pert_trip)
+            )
+            t_qvel = qvel.at[0:3].set(v_init).at[3:6].set(w_init)
+            qpos = jnp.where(is_trip_spawn, t_qpos, qpos)
+            qvel = jnp.where(is_trip_spawn, t_qvel, qvel)
+
+        next_trip_step = jax.random.randint(
+            k_tnext,
+            (),
+            minval=max(30, self.cfg.trip_interval_range[0] // 2),
+            maxval=max(31, self.cfg.trip_interval_range[1]),
+            dtype=jnp.int32,
+        )
         ctrl = self.q_nom
 
         data = self._mjx_data_template.replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
         data = mjx.forward(mjx_model, data)
 
         last_action = jnp.zeros(12, dtype=jnp.float32)
-        command = self._sample_command(k_cmd)
+        k_cmd_s, k_hl = jax.random.split(k_cmd, 2)
+        command = self._sample_command(k_cmd_s)
+        use_heading_lock = jnp.bool_(self.cfg.enable_heading_cmd) & (
+            jax.random.uniform(k_hl, ()) < 0.80
+        )
+        target_yaw = yaw.astype(jnp.float32)
+        zero_wz_init = use_heading_lock & (jnp.linalg.norm(command[:2]) > 0.15)
+        command = command.at[2].set(jnp.where(zero_wz_init, jnp.float32(0.0), command[2]))
         empty_hist = jnp.zeros((self.cfg.history_len, self.SINGLE_PROPRIO_DIM), dtype=jnp.float32)
 
         (
@@ -771,6 +958,9 @@ class AnymalEnv:
             "dir_align": zero_f,
             "pen_ortho_drift": zero_f,
             "pen_pos_stuck": zero_f,
+            "pen_heading_err": zero_f,
+            "pen_vy_drift_l1": zero_f,
+            "pen_yaw_drift_l1": zero_f,
             "pen_hip_pos": zero_f,
             "pen_duty_sym": zero_f,
             "pen_lift_sym": zero_f,
@@ -819,6 +1009,8 @@ class AnymalEnv:
             "terrain_level": level.astype(jnp.float32),
             "crashed": zero_f,
             "fell": zero_f,
+            "trip_active": zero_f,
+            "pen_fall": zero_f,
         }
 
         return EnvState(
@@ -849,14 +1041,20 @@ class AnymalEnv:
             lidar_z_bias=lidar_z_bias,
             lidar_xy_jitter=lidar_xy_jitter,
             ep_track_sum=zero_f,
+            target_yaw=target_yaw,
+            use_heading_lock=use_heading_lock,
+            trip_steps_left=jnp.int32(0),
+            trip_leg_idx=jnp.int32(0),
+            trip_hold_q=jnp.zeros(3, dtype=jnp.float32),
+            next_trip_step=next_trip_step,
             rng=rng,
             metrics=metrics,
         )
 
     def step(self, state: EnvState, action: jax.Array) -> EnvState:
         """Advance one 50 Hz policy step (10 x 500 Hz MJX physics substeps)."""
-        rng, k_obs, k_cmd, k_reset, k_push_v, k_push_dt, k_lvl = jax.random.split(
-            state.rng, 7
+        rng, k_obs, k_cmd, k_reset, k_push_v, k_push_dt, k_lvl, k_trip = jax.random.split(
+            state.rng, 8
         )
 
         mjx_model = self._build_dr_model(
@@ -901,6 +1099,134 @@ class AnymalEnv:
         else:
             next_push_step = state.next_push_step
 
+        if self.cfg.enable_leg_trips:
+            (
+                k_t_type,
+                k_t_leg,
+                k_t_dur,
+                k_t_dt,
+                k_t_lin,
+                k_t_ang,
+                k_t_jvel,
+                k_t_bias,
+            ) = jax.random.split(k_trip, 8)
+            trigger_trip = (state.step_count > 15) & (
+                state.step_count == state.next_trip_step
+            )
+            u_type = jax.random.uniform(k_t_type, ())
+            new_leg = jax.random.randint(k_t_leg, (), 0, 4, dtype=jnp.int32)
+            snag_dur = jax.random.randint(
+                k_t_dur,
+                (),
+                minval=self.cfg.trip_hold_steps_range[0],
+                maxval=self.cfg.trip_hold_steps_range[1] + 1,
+                dtype=jnp.int32,
+            )
+            dt_next = jax.random.randint(
+                k_t_dt,
+                (),
+                minval=self.cfg.trip_interval_range[0],
+                maxval=self.cfg.trip_interval_range[1] + 1,
+                dtype=jnp.int32,
+            )
+
+            # Type A (55%): Stair-riser leg snag / jam + nose-dive pitch/roll kick
+            q_by_leg = data.qpos[7:].reshape(4, 3)
+            base_snag_q = q_by_leg[new_leg]
+            hfe_bias = jax.random.uniform(k_t_bias, (), minval=-0.25, maxval=0.25)
+            snag_q = base_snag_q.at[1].add(hfe_bias)
+
+            k_la_xy, k_lb_xy, k_lb_z, k_lc_xy = jax.random.split(k_t_lin, 4)
+            k_aa_x, k_aa_y, k_aa_z, k_ab_xy, k_ab_z, k_ac_xy, k_ac_z = jax.random.split(
+                k_t_ang, 7
+            )
+
+            dv_a = jnp.concatenate(
+                [
+                    jax.random.uniform(k_la_xy, (2,), minval=-0.5, maxval=0.5),
+                    jnp.zeros((1,), dtype=jnp.float32),
+                ],
+                axis=0,
+            )
+            dw_a = jnp.array(
+                [
+                    jax.random.uniform(k_aa_x, (), minval=-1.4, maxval=1.4),
+                    jax.random.uniform(k_aa_y, (), minval=-1.2, maxval=2.0),
+                    jax.random.uniform(k_aa_z, (), minval=-0.4, maxval=0.4),
+                ],
+                dtype=jnp.float32,
+            )
+
+            # Type B (25%): Stair edge slip-off / misstep (drop + slip + leg kick)
+            dv_b = jnp.concatenate(
+                [
+                    jax.random.uniform(k_lb_xy, (2,), minval=-0.9, maxval=0.9),
+                    jax.random.uniform(k_lb_z, (1,), minval=-0.8, maxval=-0.25),
+                ],
+                axis=0,
+            )
+            dw_b = jnp.concatenate(
+                [
+                    jax.random.uniform(k_ab_xy, (2,), minval=-2.0, maxval=2.0),
+                    jax.random.uniform(k_ab_z, (1,), minval=-0.6, maxval=0.6),
+                ],
+                axis=0,
+            )
+
+            # Type C (20%): Heavy 6-DOF torso shove
+            dv_c = jnp.concatenate(
+                [
+                    jax.random.uniform(k_lc_xy, (2,), minval=-1.1, maxval=1.1),
+                    jnp.zeros((1,), dtype=jnp.float32),
+                ],
+                axis=0,
+            )
+            dw_c = jnp.concatenate(
+                [
+                    jax.random.uniform(k_ac_xy, (2,), minval=-1.6, maxval=1.6),
+                    jax.random.uniform(k_ac_z, (1,), minval=-0.8, maxval=0.8),
+                ],
+                axis=0,
+            )
+
+            is_type_a = u_type < 0.55
+            is_type_b = (u_type >= 0.55) & (u_type < 0.80)
+            dv_trip = jnp.where(is_type_a, dv_a, jnp.where(is_type_b, dv_b, dv_c))
+            dw_trip = jnp.where(is_type_a, dw_a, jnp.where(is_type_b, dw_b, dw_c))
+
+            leg_ids = jnp.array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], dtype=jnp.int32)
+            jvel_kick = jax.random.uniform(k_t_jvel, (12,), minval=-4.0, maxval=4.0)
+            jvel_mask = trigger_trip & is_type_b & (leg_ids == new_leg)
+
+            tripped_qvel = (
+                data.qvel.at[0:3]
+                .add(jnp.where(trigger_trip, dv_trip, 0.0))
+                .at[3:6]
+                .add(jnp.where(trigger_trip, dw_trip, 0.0))
+                .at[6:18]
+                .add(jnp.where(jvel_mask, jvel_kick, 0.0))
+            )
+            data = data.replace(qvel=tripped_qvel)
+            next_trip_step = jnp.where(
+                trigger_trip, state.next_trip_step + dt_next, state.next_trip_step
+            )
+
+            active_snag = trigger_trip & is_type_a
+            cur_trip_steps = jnp.where(active_snag, snag_dur, state.trip_steps_left)
+            cur_trip_leg = jnp.where(active_snag, new_leg, state.trip_leg_idx)
+            cur_trip_hold_q = jnp.where(active_snag, snag_q, state.trip_hold_q)
+
+            snag_mask = (cur_trip_steps > 0) & (leg_ids == cur_trip_leg)
+            ctrl = jnp.where(snag_mask, jnp.tile(cur_trip_hold_q, 4), ctrl)
+            data = data.replace(ctrl=ctrl)
+            next_trip_steps = jnp.maximum(cur_trip_steps - 1, 0)
+        else:
+            cur_trip_steps = state.trip_steps_left
+            next_trip_steps = state.trip_steps_left
+            cur_trip_leg = state.trip_leg_idx
+            cur_trip_hold_q = state.trip_hold_q
+            next_trip_step = state.next_trip_step
+
         data = jax.lax.fori_loop(
             0,
             self.cfg.decimation,
@@ -930,14 +1256,37 @@ class AnymalEnv:
         )
 
         # --- Reward terms (Rudin et al. style) ---
+        cfg = self.cfg
+        euler = quat_to_euler_xyz(data.qpos[3:7])
+        yaw_cur = euler[2]
+
         lin_vel_err_sq = jnp.sum(jnp.square(lin_vel_b[:2] - state.command[:2]))
         ang_vel_err_sq = jnp.square(ang_vel_b[2] - state.command[2])
+        vx_err_sq = jnp.square(lin_vel_b[0] - state.command[0])
+        vy_err_sq = jnp.square(lin_vel_b[1] - state.command[1])
+        vy_err_l1 = jnp.abs(lin_vel_b[1] - state.command[1])
+        is_straight_cmd = jnp.abs(state.command[2]) < 0.01
 
         r_track_lin = jnp.exp(-lin_vel_err_sq / 0.25)
-        r_track_ang = jnp.exp(-ang_vel_err_sq / 0.25)
+        if cfg.use_decoupled_vel_rewards:
+            r_track_vx = jnp.exp(-vx_err_sq / cfg.lin_vel_axis_sigma_sq)
+            r_track_vy = jnp.exp(-vy_err_sq / cfg.lin_vel_axis_sigma_sq)
+            r_track_lin_weighted = cfg.w_track_vx * r_track_vx + cfg.w_track_vy * r_track_vy
+            ang_sigma_sq = jnp.where(
+                is_straight_cmd,
+                cfg.straight_ang_vel_sigma_sq,
+                cfg.turn_ang_vel_sigma_sq,
+            )
+            r_track_ang = jnp.exp(-ang_vel_err_sq / ang_sigma_sq)
+            r_vy_drift_l1 = vy_err_l1
+            r_yaw_drift_l1 = jnp.abs(ang_vel_b[2]) * is_straight_cmd.astype(jnp.float32)
+        else:
+            r_track_lin_weighted = cfg.w_track_lin_vel * r_track_lin
+            r_track_ang = jnp.exp(-ang_vel_err_sq / cfg.ang_vel_sigma_sq)
+            r_vy_drift_l1 = jnp.float32(0.0)
+            r_yaw_drift_l1 = jnp.float32(0.0)
 
         # Debounced foot contact & horizontal swing speed (computed upfront for clearance)
-        cfg = self.cfg
         contact_filt = contact | state.prev_contact
         first_contact = (state.feet_air_time > 0.0) & contact_filt
         air_time = state.feet_air_time + self.control_dt
@@ -1018,6 +1367,14 @@ class AnymalEnv:
         r_dir_align = progress * jnp.exp(-v_ortho_sq / 0.09) * has_lin_cmd
         r_ortho_drift = v_ortho_sq * has_lin_cmd
 
+        # Heading-lock error penalty (blocks turning sideways to walk along flat stair treads)
+        yaw_err = jnp.arctan2(
+            jnp.sin(state.target_yaw - yaw_cur),
+            jnp.cos(state.target_yaw - yaw_cur),
+        )
+        heading_active = state.use_heading_lock & (cmd_speed > 0.15)
+        r_heading_err = jnp.square(yaw_err) * heading_active.astype(jnp.float32)
+
         # Position-stuck penalty relative to ~1.3 s EMA anchor (catches bouncing against risers)
         next_pos_anchor_xy = 0.985 * state.pos_anchor_xy + 0.015 * data.qpos[0:2]
         recent_move = jnp.linalg.norm(data.qpos[0:2] - next_pos_anchor_xy)
@@ -1079,7 +1436,7 @@ class AnymalEnv:
         )
 
         reward_raw = (
-            cfg.w_track_lin_vel * r_track_lin
+            r_track_lin_weighted
             + cfg.w_track_ang_vel * r_track_ang
             + r_air_time_weighted
             + r_foot_clearance_weighted
@@ -1103,9 +1460,13 @@ class AnymalEnv:
             + cfg.w_dir_align * r_dir_align
             + cfg.w_ortho_drift * r_ortho_drift
             + cfg.w_pos_stuck * r_pos_stuck
+            + cfg.w_heading_err * r_heading_err
+            + cfg.w_vy_drift_l1 * r_vy_drift_l1
+            + cfg.w_yaw_drift_l1 * r_yaw_drift_l1
             + cfg.w_hip_pos * r_hip_pos
             + cfg.w_duty_sym * r_duty_sym
             + cfg.w_lift_sym * r_lift_sym
+            + cfg.w_alive * jnp.float32(1.0)
         ) * self.control_dt
 
         reward = jnp.maximum(0.0, reward_raw) if cfg.only_positive_rewards else reward_raw
@@ -1120,19 +1481,46 @@ class AnymalEnv:
         )
         crashed = self._check_blocker_crash(data.qpos[0:3], data.qpos[3:7], foot_pos)
         fell = (base_height_rel < cfg.min_base_height) | (g_b[2] > cfg.max_tilt_gz)
+        pen_fall = jnp.where(
+            fell & (~is_unstable), jnp.float32(cfg.w_fall_penalty), jnp.float32(0.0)
+        )
         terminated_bool = fell | crashed | is_unstable
         truncated_bool = (next_step >= cfg.episode_length) & (~terminated_bool)
         done_bool = terminated_bool | truncated_bool
 
         # Resample command mid-episode every cmd_resample_steps
+        k_cmd_s, k_ty_s, k_hl_s = jax.random.split(k_cmd, 3)
         resample = (next_step % cfg.cmd_resample_steps) == 0
-        next_cmd = jnp.where(resample, self._sample_command(k_cmd), state.command)
-        # Update command slice in actor_obs and critic_obs if command resampled
+        new_cmd = self._sample_command(k_cmd_s)
+        next_use_hl = jnp.where(
+            resample,
+            jnp.bool_(cfg.enable_heading_cmd) & (jax.random.uniform(k_hl_s, ()) < 0.80),
+            state.use_heading_lock,
+        )
+        cardinal_idx = jax.random.randint(k_ty_s, (), 0, 4, dtype=jnp.int32)
+        cardinal_yaws = jnp.array(
+            [0.0, 0.5 * jnp.pi, jnp.pi, -0.5 * jnp.pi], dtype=jnp.float32
+        )
+        resampled_yaw = cardinal_yaws[cardinal_idx]
+        next_target_yaw = jnp.where(resample, resampled_yaw, state.target_yaw)
+        next_cmd = jnp.where(resample, new_cmd, state.command)
+        next_yaw_err = jnp.arctan2(
+            jnp.sin(next_target_yaw - yaw_cur),
+            jnp.cos(next_target_yaw - yaw_cur),
+        )
+        heading_wz = jnp.where(
+            jnp.abs(next_yaw_err) > 0.15,
+            jnp.clip(cfg.heading_kp * next_yaw_err, -1.0, 1.0),
+            jnp.float32(0.0),
+        )
+        apply_hl = next_use_hl & (jnp.linalg.norm(next_cmd[:2]) > 0.15)
+        next_cmd = next_cmd.at[2].set(jnp.where(apply_hl, heading_wz, next_cmd[2]))
+        # Update command slice in actor_obs and critic_obs
         next_actor_obs = next_actor_obs.at[self._cmd_start : self._cmd_end].set(next_cmd)
         next_critic_obs = next_critic_obs.at[self._cmd_start : self._cmd_end].set(next_cmd)
 
-        # Clean unstable/NaN values from reward/obs/metrics before logging or bootstrapping
-        reward = jnp.where(is_unstable, jnp.float32(0.0), reward)
+        # Clean unstable/NaN values and apply unclipped fall penalty
+        reward = jnp.where(is_unstable, jnp.float32(0.0), reward + pen_fall)
         reward_raw_safe = jnp.where(is_unstable, jnp.float32(0.0), reward_raw)
         lin_vel_err_safe = jnp.where(is_unstable, jnp.float32(0.0), jnp.sqrt(lin_vel_err_sq))
         ang_vel_err_safe = jnp.where(is_unstable, jnp.float32(0.0), jnp.sqrt(ang_vel_err_sq))
@@ -1163,7 +1551,6 @@ class AnymalEnv:
         def safe_v(val: jax.Array) -> jax.Array:
             return jnp.where(is_unstable, jnp.zeros_like(val, dtype=jnp.float32), val.astype(jnp.float32))
 
-        euler = quat_to_euler_xyz(data.qpos[3:7])
         rad2deg = jnp.float32(180.0 / jnp.pi)
         torque_abs = jnp.abs(data.actuator_force)
 
@@ -1193,6 +1580,9 @@ class AnymalEnv:
             "dir_align": safe_s(cfg.w_dir_align * r_dir_align),
             "pen_ortho_drift": safe_s(cfg.w_ortho_drift * r_ortho_drift),
             "pen_pos_stuck": safe_s(cfg.w_pos_stuck * r_pos_stuck),
+            "pen_heading_err": safe_s(cfg.w_heading_err * r_heading_err),
+            "pen_vy_drift_l1": safe_s(cfg.w_vy_drift_l1 * r_vy_drift_l1),
+            "pen_yaw_drift_l1": safe_s(cfg.w_yaw_drift_l1 * r_yaw_drift_l1),
             "pen_hip_pos": safe_s(cfg.w_hip_pos * r_hip_pos),
             "pen_duty_sym": safe_s(cfg.w_duty_sym * r_duty_sym),
             "pen_lift_sym": safe_s(cfg.w_lift_sym * r_lift_sym),
@@ -1241,6 +1631,8 @@ class AnymalEnv:
             "terrain_level": state.terrain_level.astype(jnp.float32),
             "crashed": safe_s(crashed.astype(jnp.float32)),
             "fell": safe_s(fell.astype(jnp.float32)),
+            "trip_active": safe_s((cur_trip_steps > 0).astype(jnp.float32)),
+            "pen_fall": safe_s(pen_fall),
         }
 
         return EnvState(
@@ -1271,6 +1663,12 @@ class AnymalEnv:
             lidar_z_bias=select(reset_state.lidar_z_bias, state.lidar_z_bias),
             lidar_xy_jitter=select(reset_state.lidar_xy_jitter, state.lidar_xy_jitter),
             ep_track_sum=select(reset_state.ep_track_sum, next_ep_track_sum),
+            target_yaw=select(reset_state.target_yaw, next_target_yaw),
+            use_heading_lock=select(reset_state.use_heading_lock, next_use_hl),
+            trip_steps_left=select(reset_state.trip_steps_left, next_trip_steps),
+            trip_leg_idx=select(reset_state.trip_leg_idx, cur_trip_leg),
+            trip_hold_q=select(reset_state.trip_hold_q, cur_trip_hold_q),
+            next_trip_step=select(reset_state.next_trip_step, next_trip_step),
             rng=rng,
             metrics=metrics,
         )

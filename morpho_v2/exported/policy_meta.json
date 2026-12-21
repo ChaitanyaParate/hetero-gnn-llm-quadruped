@@ -1,6 +1,6 @@
 {
-  "checkpoint": "morpho_v2/checkpoints/apartment_gnn_v3/best.pkl",
-  "total_steps_trained": 19857408,
+  "checkpoint": "morpho_v2/checkpoints/stair_recovery_gnn/best.pkl",
+  "total_steps_trained": 19955712,
   "env_cfg": {
     "action_scale": 0.5,
     "action_clip": 2.5,

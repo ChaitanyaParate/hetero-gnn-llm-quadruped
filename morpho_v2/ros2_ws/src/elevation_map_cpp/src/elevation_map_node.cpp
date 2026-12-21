@@ -80,17 +80,25 @@ void ElevationMapNode::on_lidar(const sensor_msgs::msg::PointCloud2::SharedPtr m
 
   geometry_msgs::msg::TransformStamped tf;
   try {
-    tf = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, tf2::TimePointZero);
-  } catch (const tf2::TransformException& ex) {
-    RCLCPP_WARN_THROTTLE(
-        this->get_logger(),
-        *this->get_clock(),
-        2000,
-        "TF lookup %s <- %s failed: %s",
-        odom_frame_.c_str(),
-        msg->header.frame_id.c_str(),
-        ex.what());
-    return;
+    tf = tf_buffer_->lookupTransform(
+        odom_frame_,
+        msg->header.frame_id,
+        msg->header.stamp,
+        rclcpp::Duration::from_seconds(0.02));
+  } catch (const tf2::TransformException&) {
+    try {
+      tf = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, tf2::TimePointZero);
+    } catch (const tf2::TransformException& ex) {
+      RCLCPP_WARN_THROTTLE(
+          this->get_logger(),
+          *this->get_clock(),
+          2000,
+          "TF lookup %s <- %s failed: %s",
+          odom_frame_.c_str(),
+          msg->header.frame_id.c_str(),
+          ex.what());
+      return;
+    }
   }
 
   int off_x = -1;

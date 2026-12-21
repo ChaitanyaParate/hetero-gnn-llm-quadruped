@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rl_policy_cpp</name>
+  <version>0.1.0</version>
+  <description>50 Hz CPU ONNX Runtime C++ inference node for Morpho-V2 Metric HeteroGNN</description>
+  <maintainer email="paratechaitanya5@gmail.com">Chaitanya Parate</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>morpho_graph_cpp</depend>
+  <depend>onnxruntime_vendor</depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>mujoco_sim_cpp</exec_depend>
+  <exec_depend>elevation_map_cpp</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
