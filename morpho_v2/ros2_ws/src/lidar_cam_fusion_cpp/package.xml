@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>lidar_cam_fusion_cpp</name>
+  <version>0.1.0</version>
+  <description>Pure C++17 3D LiDAR to 2D RGB detection fusion node publishing /detections_3d, /scene_objects JSON, and RViz2 markers for Morpho-V2</description>
+  <maintainer email="paratechaitanya5@gmail.com">Chaitanya Parate</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>vision_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

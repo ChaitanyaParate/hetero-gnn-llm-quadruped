@@ -103,6 +103,18 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /camera/image_raw
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Scene Objects 3D
+      Namespaces:
+        {}
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /scene_objects/markers
+      Value: true
   Global Options:
     Background Color: 28; 32; 38
     Fixed Frame: odom

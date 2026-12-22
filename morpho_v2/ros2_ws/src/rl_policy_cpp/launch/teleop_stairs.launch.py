@@ -24,6 +24,7 @@ def generate_launch_description() -> LaunchDescription:
     enable_camera_arg = DeclareLaunchArgument("enable_camera", default_value="true")
     camera_rate_hz_arg = DeclareLaunchArgument("camera_rate_hz", default_value="50.0")
     use_yolo_arg = DeclareLaunchArgument("use_yolo", default_value="true")
+    use_fusion_arg = DeclareLaunchArgument("use_fusion", default_value="true")
 
     mujoco_node = Node(
         package="mujoco_sim_cpp",
@@ -71,6 +72,14 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
     )
 
+    fusion_node = Node(
+        package="lidar_cam_fusion_cpp",
+        executable="lidar_cam_fusion_node",
+        name="lidar_cam_fusion_node",
+        condition=IfCondition(LaunchConfiguration("use_fusion")),
+        output="screen",
+    )
+
     rviz_node = Node(
         package="rviz2",
         executable="rviz2",
@@ -91,10 +100,12 @@ def generate_launch_description() -> LaunchDescription:
             enable_camera_arg,
             camera_rate_hz_arg,
             use_yolo_arg,
+            use_fusion_arg,
             mujoco_node,
             elevation_node,
             policy_node,
             yolo_node,
+            fusion_node,
             rviz_node,
         ]
     )
