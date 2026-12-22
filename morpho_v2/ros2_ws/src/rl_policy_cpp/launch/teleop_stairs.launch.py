@@ -21,6 +21,9 @@ def generate_launch_description() -> LaunchDescription:
     use_rviz_arg = DeclareLaunchArgument("use_rviz", default_value="true")
     use_viewer_arg = DeclareLaunchArgument("use_viewer", default_value="true")
     enable_viewer_teleop_arg = DeclareLaunchArgument("enable_viewer_teleop", default_value="true")
+    enable_camera_arg = DeclareLaunchArgument("enable_camera", default_value="true")
+    camera_rate_hz_arg = DeclareLaunchArgument("camera_rate_hz", default_value="50.0")
+    use_yolo_arg = DeclareLaunchArgument("use_yolo", default_value="true")
 
     mujoco_node = Node(
         package="mujoco_sim_cpp",
@@ -35,6 +38,12 @@ def generate_launch_description() -> LaunchDescription:
                 "use_viewer": ParameterValue(LaunchConfiguration("use_viewer"), value_type=bool),
                 "enable_viewer_teleop": ParameterValue(
                     LaunchConfiguration("enable_viewer_teleop"), value_type=bool
+                ),
+                "enable_camera": ParameterValue(
+                    LaunchConfiguration("enable_camera"), value_type=bool
+                ),
+                "camera_rate_hz": ParameterValue(
+                    LaunchConfiguration("camera_rate_hz"), value_type=float
                 ),
             }
         ],
@@ -51,6 +60,14 @@ def generate_launch_description() -> LaunchDescription:
         package="rl_policy_cpp",
         executable="rl_policy_node",
         name="rl_policy_node",
+        output="screen",
+    )
+
+    yolo_node = Node(
+        package="vision_yolo_cpp",
+        executable="vision_yolo_node",
+        name="vision_yolo_node",
+        condition=IfCondition(LaunchConfiguration("use_yolo")),
         output="screen",
     )
 
@@ -71,9 +88,13 @@ def generate_launch_description() -> LaunchDescription:
             use_rviz_arg,
             use_viewer_arg,
             enable_viewer_teleop_arg,
+            enable_camera_arg,
+            camera_rate_hz_arg,
+            use_yolo_arg,
             mujoco_node,
             elevation_node,
             policy_node,
+            yolo_node,
             rviz_node,
         ]
     )

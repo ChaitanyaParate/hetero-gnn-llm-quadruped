@@ -128,6 +128,11 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   lidar_rate_hz_ = this->declare_parameter<double>("lidar_rate_hz", 15.0);
   use_viewer_ = this->declare_parameter<bool>("use_viewer", true);
   enable_viewer_teleop_ = this->declare_parameter<bool>("enable_viewer_teleop", true);
+  enable_camera_ = this->declare_parameter<bool>("enable_camera", true);
+  camera_name_ = this->declare_parameter<std::string>("camera_name", "head_cam");
+  camera_width_ = this->declare_parameter<int>("camera_width", 640);
+  camera_height_ = this->declare_parameter<int>("camera_height", 480);
+  camera_rate_hz_ = this->declare_parameter<double>("camera_rate_hz", 50.0);
 
   init_mujoco();
   init_lidar_rays();
@@ -137,6 +142,8 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/odom", 10);
   imu_pub_ = this->create_publisher<sensor_msgs::msg::Imu>("/imu", 10);
   lidar_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar/points", 10);
+  camera_image_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/camera/image_raw", 10);
+  camera_info_pub_ = this->create_publisher<sensor_msgs::msg::CameraInfo>("/camera/camera_info", 10);
   cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
 
   joint_target_sub_ = this->create_subscription<std_msgs::msg::Float64MultiArray>(
@@ -161,20 +168,27 @@ MujocoSimNode::MujocoSimNode() : Node("mujoco_sim_node") {
   last_cmd_time_ = std::chrono::steady_clock::now();
   running_.store(true);
   physics_thread_ = std::thread(&MujocoSimNode::physics_loop, this);
-  if (use_viewer_) {
+  const bool need_gl_thread = use_viewer_ || (enable_camera_ && head_cam_id_ >= 0);
+  if (need_gl_thread) {
     viewer_thread_ = std::thread(&MujocoSimNode::viewer_loop, this);
   }
 
   RCLCPP_INFO(
       this->get_logger(),
-      "Started mujoco_sim_node | xml=%s | dt=%.4fs (%.0f Hz) | nu=%d | lidar=%dx%d @ %.1f Hz",
+      "Started mujoco_sim_node | xml=%s | dt=%.4fs (%.0f Hz) | nu=%d | lidar=%dx%d @ %.1f Hz | camera=%s",
       xml_path_.c_str(),
       m_->opt.timestep,
       1.0 / m_->opt.timestep,
       num_actuators_,
       lidar_n_elev_,
       lidar_n_azim_,
-      lidar_rate_hz_);
+      lidar_rate_hz_,
+      (enable_camera_ && head_cam_id_ >= 0)
+          ? (camera_name_ + " " + std::to_string(camera_width_) + "x" +
+             std::to_string(camera_height_) + " @ " +
+             std::to_string(static_cast<int>(std::round(camera_rate_hz_))) + " Hz")
+                .c_str()
+          : "DISABLED");
 }
 
 MujocoSimNode::~MujocoSimNode() {
@@ -270,6 +284,14 @@ void MujocoSimNode::init_mujoco() {
   if (lidar_site_id_ < 0) {
     RCLCPP_WARN(this->get_logger(), "Site 'lidar_site' not found; /lidar/points disabled.");
   }
+
+  head_cam_id_ = mj_name2id(m_, mjOBJ_CAMERA, camera_name_.c_str());
+  if (enable_camera_ && head_cam_id_ < 0) {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "Camera '%s' not found; /camera/image_raw disabled.",
+        camera_name_.c_str());
+  }
 }
 
 void MujocoSimNode::init_lidar_rays() {
@@ -306,26 +328,54 @@ void MujocoSimNode::init_lidar_rays() {
 }
 
 void MujocoSimNode::publish_static_tf() {
-  if (lidar_site_id_ < 0) {
-    return;
+  std::vector<geometry_msgs::msg::TransformStamped> tfs;
+  const auto stamp = this->get_clock()->now();
+
+  if (lidar_site_id_ >= 0) {
+    geometry_msgs::msg::TransformStamped tf_msg;
+    tf_msg.header.stamp = stamp;
+    tf_msg.header.frame_id = "base";
+    tf_msg.child_frame_id = "lidar_link";
+
+    const mjtNum* p = &m_->site_pos[3 * lidar_site_id_];
+    const mjtNum* q = &m_->site_quat[4 * lidar_site_id_];  // MuJoCo [w, x, y, z]
+
+    tf_msg.transform.translation.x = p[0];
+    tf_msg.transform.translation.y = p[1];
+    tf_msg.transform.translation.z = p[2];
+    tf_msg.transform.rotation.w = q[0];
+    tf_msg.transform.rotation.x = q[1];
+    tf_msg.transform.rotation.y = q[2];
+    tf_msg.transform.rotation.z = q[3];
+    tfs.push_back(tf_msg);
   }
-  geometry_msgs::msg::TransformStamped tf_msg;
-  tf_msg.header.stamp = this->get_clock()->now();
-  tf_msg.header.frame_id = "base";
-  tf_msg.child_frame_id = "lidar_link";
 
-  const mjtNum* p = &m_->site_pos[3 * lidar_site_id_];
-  const mjtNum* q = &m_->site_quat[4 * lidar_site_id_];  // MuJoCo [w, x, y, z]
+  if (head_cam_id_ >= 0) {
+    geometry_msgs::msg::TransformStamped cam_tf;
+    cam_tf.header.stamp = stamp;
+    cam_tf.header.frame_id = "base";
+    cam_tf.child_frame_id = "head_cam_optical";
 
-  tf_msg.transform.translation.x = p[0];
-  tf_msg.transform.translation.y = p[1];
-  tf_msg.transform.translation.z = p[2];
-  tf_msg.transform.rotation.w = q[0];
-  tf_msg.transform.rotation.x = q[1];
-  tf_msg.transform.rotation.y = q[2];
-  tf_msg.transform.rotation.z = q[3];
+    const mjtNum* p = &m_->cam_pos[3 * head_cam_id_];
+    const mjtNum* q = &m_->cam_quat[4 * head_cam_id_];  // MuJoCo [w, x, y, z]
+    // MuJoCo camera looks along -Z with +Y up; ROS optical frame looks along +Z with +Y down
+    const Eigen::Quaterniond q_mj(q[0], q[1], q[2], q[3]);
+    const Eigen::Quaterniond q_mj_to_opt(0.0, 1.0, 0.0, 0.0);  // 180 deg about X
+    const Eigen::Quaterniond q_opt = (q_mj * q_mj_to_opt).normalized();
 
-  static_tf_broadcaster_->sendTransform(tf_msg);
+    cam_tf.transform.translation.x = p[0];
+    cam_tf.transform.translation.y = p[1];
+    cam_tf.transform.translation.z = p[2];
+    cam_tf.transform.rotation.w = q_opt.w();
+    cam_tf.transform.rotation.x = q_opt.x();
+    cam_tf.transform.rotation.y = q_opt.y();
+    cam_tf.transform.rotation.z = q_opt.z();
+    tfs.push_back(cam_tf);
+  }
+
+  if (!tfs.empty()) {
+    static_tf_broadcaster_->sendTransform(tfs);
+  }
 }
 
 void MujocoSimNode::on_joint_targets(const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
@@ -436,34 +486,94 @@ void MujocoSimNode::viewer_loop() {
   if (!glfwInit()) {
     RCLCPP_WARN(
         this->get_logger(),
-        "glfwInit() failed; continuing headless without MuJoCo viewer window.");
+        "glfwInit() failed; continuing headless without MuJoCo viewer/camera.");
     return;
   }
 
+  const int win_w = use_viewer_ ? 1280 : std::max(camera_width_, 640);
+  const int win_h = use_viewer_ ? 720 : std::max(camera_height_, 480);
+  if (!use_viewer_) {
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+  }
+
   GLFWwindow* window =
-      glfwCreateWindow(1280, 720, "Morpho-V2 MuJoCo Viewer (ROS 2)", nullptr, nullptr);
+      glfwCreateWindow(win_w, win_h, "Morpho-V2 MuJoCo Viewer (ROS 2)", nullptr, nullptr);
   if (!window) {
     RCLCPP_WARN(
         this->get_logger(),
-        "glfwCreateWindow() failed; continuing headless without MuJoCo viewer window.");
+        "glfwCreateWindow() failed; continuing headless without MuJoCo viewer/camera.");
     glfwTerminate();
     return;
   }
 
   glfwMakeContextCurrent(window);
-  glfwSwapInterval(1);
+  if (use_viewer_) {
+    // Disable VSync so 60 Hz monitor refresh never quantizes a 50 Hz (20 ms) loop down to 30 Hz
+    glfwSwapInterval(0);
+  }
 
   mjvCamera cam;
+  mjvCamera head_cam;
   mjvOption opt;
+  mjvOption cam_opt;
   mjvScene scn;
   mjrContext con;
 
   reset_tracking_camera(&cam, base_body_id_);
+  mjv_defaultCamera(&head_cam);
+  head_cam.type = mjCAMERA_FIXED;
+  head_cam.fixedcamid = head_cam_id_;
   mjv_defaultOption(&opt);
+  mjv_defaultOption(&cam_opt);
   mjv_defaultScene(&scn);
   mjr_defaultContext(&con);
   mjv_makeScene(m_, &scn, 4000);
   mjr_makeContext(m_, &con, mjFONTSCALE_150);
+
+  // Offscreen RGB camera buffers & exact pinhole CameraInfo
+  const bool cam_active = enable_camera_ && head_cam_id_ >= 0 && con.offWidth > 0 && con.offHeight > 0;
+  const int cam_w = cam_active ? std::min(camera_width_, con.offWidth) : 0;
+  const int cam_h = cam_active ? std::min(camera_height_, con.offHeight) : 0;
+  std::vector<unsigned char> rgb_raw;
+  sensor_msgs::msg::Image img_msg;
+  sensor_msgs::msg::CameraInfo info_msg;
+
+  if (cam_active) {
+    if (cam_w < camera_width_ || cam_h < camera_height_) {
+      RCLCPP_WARN(
+          this->get_logger(),
+          "Clamping camera resolution to MuJoCo offscreen buffer %dx%d (requested %dx%d)",
+          cam_w,
+          cam_h,
+          camera_width_,
+          camera_height_);
+    }
+    const size_t row_bytes = static_cast<size_t>(cam_w) * 3;
+    rgb_raw.resize(row_bytes * static_cast<size_t>(cam_h));
+
+    img_msg.header.frame_id = "head_cam_optical";
+    img_msg.width = static_cast<uint32_t>(cam_w);
+    img_msg.height = static_cast<uint32_t>(cam_h);
+    img_msg.encoding = "rgb8";
+    img_msg.is_bigendian = false;
+    img_msg.step = static_cast<uint32_t>(row_bytes);
+    img_msg.data.resize(row_bytes * static_cast<size_t>(cam_h));
+
+    const double fovy_deg = static_cast<double>(m_->cam_fovy[head_cam_id_]);
+    const double fy = 0.5 * static_cast<double>(cam_h) / std::tan(0.5 * fovy_deg * kPi / 180.0);
+    const double fx = fy;
+    const double cx = 0.5 * static_cast<double>(cam_w);
+    const double cy = 0.5 * static_cast<double>(cam_h);
+
+    info_msg.header.frame_id = "head_cam_optical";
+    info_msg.width = static_cast<uint32_t>(cam_w);
+    info_msg.height = static_cast<uint32_t>(cam_h);
+    info_msg.distortion_model = "plumb_bob";
+    info_msg.d = {0.0, 0.0, 0.0, 0.0, 0.0};
+    info_msg.k = {fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0};
+    info_msg.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    info_msg.p = {fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0};
+  }
 
   ViewerUiState ui;
   ui.m = m_;
@@ -473,82 +583,106 @@ void MujocoSimNode::viewer_loop() {
   ui.speed_scale = 1.0;
   ui.pending_trip = &pending_trip_;
 
-  glfwSetWindowUserPointer(window, &ui);
-  glfwSetMouseButtonCallback(window, mouse_button_cb);
-  glfwSetCursorPosCallback(window, cursor_pos_cb);
-  glfwSetScrollCallback(window, scroll_cb);
-  glfwSetKeyCallback(window, key_cb);
+  if (use_viewer_) {
+    glfwSetWindowUserPointer(window, &ui);
+    glfwSetMouseButtonCallback(window, mouse_button_cb);
+    glfwSetCursorPosCallback(window, cursor_pos_cb);
+    glfwSetScrollCallback(window, scroll_cb);
+    glfwSetKeyCallback(window, key_cb);
 
-  RCLCPP_INFO(
-      this->get_logger(),
-      "MuJoCo 3D Viewer ready | Hold-to-drive: WASD/Arrows=Move/Turn, Q/E=Strafe, "
-      "Shift=Turbo, Ctrl=Slow, +/-=Speed, Space=Stop, P=Trip, T=Toggle teleop, R=Reset cam");
+    RCLCPP_INFO(
+        this->get_logger(),
+        "MuJoCo 3D Viewer ready | Hold-to-drive: WASD/Arrows=Move/Turn, Q/E=Strafe, "
+        "Shift=Turbo, Ctrl=Slow, +/-=Speed, Space=Stop, P=Trip, T=Toggle teleop, R=Reset cam");
+  } else {
+    RCLCPP_INFO(this->get_logger(), "Headless offscreen camera GL context ready (%dx%d).", cam_w, cam_h);
+  }
 
-  const auto frame_dur = std::chrono::milliseconds(33);  // ~30 Hz
+  const double loop_hz = std::clamp(camera_rate_hz_, 30.0, 60.0);
+  const auto frame_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(1.0 / loop_hz));
+  const auto cam_period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(1.0 / std::max(camera_rate_hz_, 1.0)));
+  const bool pub_every_frame = (camera_rate_hz_ >= loop_hz - 0.5);
   auto next_frame = std::chrono::steady_clock::now();
+  auto last_cam_pub = next_frame - cam_period;
   bool teleop_was_active = false;
 
-  while (running_.load(std::memory_order_relaxed) && !glfwWindowShouldClose(window)) {
-    glfwPollEvents();
-    if (glfwWindowShouldClose(window)) {
-      if (teleop_was_active) {
-        cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
-        teleop_was_active = false;
-      }
-      break;
-    }
-
-    // Sample simultaneous key states for hold-to-drive multi-key-chord teleop
-    const bool focused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE);
-    const bool fwd =
-        (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS);
-    const bool back =
-        (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS);
-    const bool turn_l =
-        (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS);
-    const bool turn_r =
-        (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS);
-    const bool strafe_l = (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS);
-    const bool strafe_r = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS);
-    const bool stop_key = (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS);
-    const bool turbo =
-        (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
-    const bool slow =
-        (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) ||
-        (glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS);
-
-    const bool any_drive_key =
-        fwd || back || turn_l || turn_r || strafe_l || strafe_r || stop_key;
+  while (running_.load(std::memory_order_relaxed) && (!use_viewer_ || !glfwWindowShouldClose(window))) {
+    bool focused = false;
+    bool fwd = false;
+    bool back = false;
+    bool turn_l = false;
+    bool turn_r = false;
+    bool strafe_l = false;
+    bool strafe_r = false;
+    bool stop_key = false;
+    bool turbo = false;
+    bool slow = false;
+    bool any_drive_key = false;
     double vx = 0.0;
     double vy = 0.0;
     double vw = 0.0;
 
-    if (ui.teleop_enabled && focused && any_drive_key) {
-      if (!stop_key) {
-        const double mode_mult = turbo ? 1.35 : (slow ? 0.55 : 1.0);
-        const double mult = ui.speed_scale * mode_mult;
-        vx = std::clamp(
-            (fwd ? 0.60 * mult : 0.0) - (back ? 0.40 * mult : 0.0), -0.55, 0.90);
-        vy = std::clamp(
-            ((strafe_l ? 1.0 : 0.0) - (strafe_r ? 1.0 : 0.0)) * 0.35 * mult, -0.45, 0.45);
-        vw = std::clamp(
-            ((turn_l ? 1.0 : 0.0) - (turn_r ? 1.0 : 0.0)) * 0.70 * mult, -0.95, 0.95);
+    if (use_viewer_) {
+      glfwPollEvents();
+      if (glfwWindowShouldClose(window)) {
+        if (teleop_was_active) {
+          cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+          teleop_was_active = false;
+        }
+        break;
       }
-      geometry_msgs::msg::Twist cmd_msg;
-      cmd_msg.linear.x = vx;
-      cmd_msg.linear.y = vy;
-      cmd_msg.angular.z = vw;
-      cmd_vel_pub_->publish(cmd_msg);
-      teleop_was_active = true;
-    } else if (teleop_was_active) {
-      // Publish zero once on release, focus loss, or toggle-off so external /cmd_vel publishers aren't fought
-      cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
-      teleop_was_active = false;
+
+      // Sample simultaneous key states for hold-to-drive multi-key-chord teleop
+      focused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE);
+      fwd =
+          (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS);
+      back =
+          (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS);
+      turn_l =
+          (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS);
+      turn_r =
+          (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS);
+      strafe_l = (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS);
+      strafe_r = (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS);
+      stop_key = (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS);
+      turbo =
+          (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+      slow =
+          (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) ||
+          (glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS);
+
+      any_drive_key =
+          fwd || back || turn_l || turn_r || strafe_l || strafe_r || stop_key;
+
+      if (ui.teleop_enabled && focused && any_drive_key) {
+        if (!stop_key) {
+          const double mode_mult = turbo ? 1.35 : (slow ? 0.55 : 1.0);
+          const double mult = ui.speed_scale * mode_mult;
+          vx = std::clamp(
+              (fwd ? 0.60 * mult : 0.0) - (back ? 0.40 * mult : 0.0), -0.55, 0.90);
+          vy = std::clamp(
+              ((strafe_l ? 1.0 : 0.0) - (strafe_r ? 1.0 : 0.0)) * 0.35 * mult, -0.45, 0.45);
+          vw = std::clamp(
+              ((turn_l ? 1.0 : 0.0) - (turn_r ? 1.0 : 0.0)) * 0.70 * mult, -0.95, 0.95);
+        }
+        geometry_msgs::msg::Twist cmd_msg;
+        cmd_msg.linear.x = vx;
+        cmd_msg.linear.y = vy;
+        cmd_msg.angular.z = vw;
+        cmd_vel_pub_->publish(cmd_msg);
+        teleop_was_active = true;
+      } else if (teleop_was_active) {
+        // Publish zero once on release, focus loss, or toggle-off so external /cmd_vel publishers aren't fought
+        cmd_vel_pub_->publish(geometry_msgs::msg::Twist{});
+        teleop_was_active = false;
+      }
     }
 
     {
@@ -559,75 +693,109 @@ void MujocoSimNode::viewer_loop() {
     mj_comPos(m_, d_vis_);
     mj_camlight(m_, d_vis_);
 
-    int fb_w = 0;
-    int fb_h = 0;
-    glfwGetFramebufferSize(window, &fb_w, &fb_h);
-    const mjrRect viewport = {0, 0, fb_w, fb_h};
-
-    mjv_updateScene(m_, d_vis_, &opt, nullptr, &cam, mjCAT_ALL, &scn);
-    mjr_render(viewport, &scn, &con);
-
-    // On-screen teleop HUD overlay
-    std::string active_keys;
-    auto append_key = [&active_keys](const char* label) {
-      if (!active_keys.empty()) active_keys += '+';
-      active_keys += label;
-    };
-    if (ui.teleop_enabled && focused && any_drive_key) {
-      if (stop_key) {
-        active_keys = "STOP";
-      } else {
-        if (fwd) append_key("W");
-        if (back) append_key("S");
-        if (turn_l) append_key("A");
-        if (turn_r) append_key("D");
-        if (strafe_l) append_key("Q");
-        if (strafe_r) append_key("E");
-        if (turbo) {
-          append_key("SHIFT");
-        } else if (slow) {
-          append_key("CTRL");
-        }
+    // 1. Offscreen onboard RGB camera render (same single GL-owning thread)
+    const auto now_cam = std::chrono::steady_clock::now();
+    if (cam_active && (pub_every_frame || (now_cam - last_cam_pub) >= cam_period)) {
+      last_cam_pub = pub_every_frame ? now_cam : (last_cam_pub + cam_period);
+      if (now_cam - last_cam_pub > cam_period) {
+        last_cam_pub = now_cam;
       }
-    } else {
-      active_keys = "IDLE";
+      const mjrRect cam_vp = {0, 0, cam_w, cam_h};
+      mjr_setBuffer(mjFB_OFFSCREEN, &con);
+      mjv_updateScene(m_, d_vis_, &cam_opt, nullptr, &head_cam, mjCAT_ALL, &scn);
+      mjr_render(cam_vp, &scn, &con);
+      mjr_readPixels(rgb_raw.data(), nullptr, cam_vp, &con);
+
+      // OpenGL framebuffer origin is bottom-left; flip vertically to ROS top-left row order
+      const size_t row_bytes = static_cast<size_t>(cam_w) * 3;
+      for (int y = 0; y < cam_h; ++y) {
+        const size_t src_row = static_cast<size_t>(cam_h - 1 - y);
+        std::memcpy(
+            img_msg.data.data() + static_cast<size_t>(y) * row_bytes,
+            rgb_raw.data() + src_row * row_bytes,
+            row_bytes);
+      }
+
+      const auto cam_stamp = this->get_clock()->now();
+      img_msg.header.stamp = cam_stamp;
+      info_msg.header.stamp = cam_stamp;
+      camera_image_pub_->publish(img_msg);
+      camera_info_pub_->publish(info_msg);
     }
 
-    const char* mode_str = turbo ? "TURBO" : (slow ? "SLOW" : "NORM");
-    const char* teleop_str = !ui.teleop_enabled ? "OFF (T)" : (focused ? "ON" : "UNFOCUSED");
-    const double base_z = (m_->nq >= 3) ? d_vis_->qpos[2] : 0.0;
+    // 2. Interactive MuJoCo 3D viewer window render
+    if (use_viewer_) {
+      int fb_w = 0;
+      int fb_h = 0;
+      glfwGetFramebufferSize(window, &fb_w, &fb_h);
+      const mjrRect viewport = {0, 0, fb_w, fb_h};
 
-    char overlay_left[512];
-    char overlay_right[512];
-    std::snprintf(
-        overlay_left,
-        sizeof(overlay_left),
-        "Teleop\n"
-        "Keys\n"
-        "Cmd (vx, vy, vw)\n"
-        "Speed\n"
-        "Base Z\n"
-        "Controls");
-    std::snprintf(
-        overlay_right,
-        sizeof(overlay_right),
-        "%s\n"
-        "%s\n"
-        "(%+.2f, %+.2f, %+.2f)\n"
-        "%.1fx [%s] (+/-)\n"
-        "%.2f m\n"
-        "Hold WASD/Arrows, Q/E, Shift/Ctrl, Space, P=Trip, T, R",
-        teleop_str,
-        active_keys.c_str(),
-        vx,
-        vy,
-        vw,
-        ui.speed_scale,
-        mode_str,
-        base_z);
-    mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, overlay_left, overlay_right, &con);
+      mjr_setBuffer(mjFB_WINDOW, &con);
+      mjv_updateScene(m_, d_vis_, &opt, nullptr, &cam, mjCAT_ALL, &scn);
+      mjr_render(viewport, &scn, &con);
 
-    glfwSwapBuffers(window);
+      // On-screen teleop HUD overlay
+      std::string active_keys;
+      auto append_key = [&active_keys](const char* label) {
+        if (!active_keys.empty()) active_keys += '+';
+        active_keys += label;
+      };
+      if (ui.teleop_enabled && focused && any_drive_key) {
+        if (stop_key) {
+          active_keys = "STOP";
+        } else {
+          if (fwd) append_key("W");
+          if (back) append_key("S");
+          if (turn_l) append_key("A");
+          if (turn_r) append_key("D");
+          if (strafe_l) append_key("Q");
+          if (strafe_r) append_key("E");
+          if (turbo) {
+            append_key("SHIFT");
+          } else if (slow) {
+            append_key("CTRL");
+          }
+        }
+      } else {
+        active_keys = "IDLE";
+      }
+
+      const char* mode_str = turbo ? "TURBO" : (slow ? "SLOW" : "NORM");
+      const char* teleop_str = !ui.teleop_enabled ? "OFF (T)" : (focused ? "ON" : "UNFOCUSED");
+      const double base_z = (m_->nq >= 3) ? d_vis_->qpos[2] : 0.0;
+
+      char overlay_left[512];
+      char overlay_right[512];
+      std::snprintf(
+          overlay_left,
+          sizeof(overlay_left),
+          "Teleop\n"
+          "Keys\n"
+          "Cmd (vx, vy, vw)\n"
+          "Speed\n"
+          "Base Z\n"
+          "Controls");
+      std::snprintf(
+          overlay_right,
+          sizeof(overlay_right),
+          "%s\n"
+          "%s\n"
+          "(%+.2f, %+.2f, %+.2f)\n"
+          "%.1fx [%s] (+/-)\n"
+          "%.2f m\n"
+          "Hold WASD/Arrows, Q/E, Shift/Ctrl, Space, P=Trip, T, R",
+          teleop_str,
+          active_keys.c_str(),
+          vx,
+          vy,
+          vw,
+          ui.speed_scale,
+          mode_str,
+          base_z);
+      mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, overlay_left, overlay_right, &con);
+
+      glfwSwapBuffers(window);
+    }
 
     next_frame += frame_dur;
     const auto now = std::chrono::steady_clock::now();

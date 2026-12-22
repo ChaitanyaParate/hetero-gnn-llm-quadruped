@@ -15,6 +15,8 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/camera_info.hpp"
+#include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
@@ -58,6 +60,7 @@ class MujocoSimNode : public rclcpp::Node {
 
   int num_actuators_ = 0;
   int lidar_site_id_ = -1;
+  int head_cam_id_ = -1;
   int base_body_id_ = 1;
 
   std::vector<std::string> joint_names_;
@@ -79,6 +82,11 @@ class MujocoSimNode : public rclcpp::Node {
   double lidar_rate_hz_ = 15.0;
   bool use_viewer_ = true;
   bool enable_viewer_teleop_ = true;
+  bool enable_camera_ = true;
+  std::string camera_name_ = "head_cam";
+  int camera_width_ = 640;
+  int camera_height_ = 480;
+  double camera_rate_hz_ = 50.0;
 
   // Multi-thread synchronization
   std::atomic<bool> running_{false};
@@ -107,6 +115,8 @@ class MujocoSimNode : public rclcpp::Node {
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr camera_image_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr joint_target_sub_;
 
