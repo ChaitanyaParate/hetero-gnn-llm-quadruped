@@ -136,17 +136,17 @@ TEST(HlcPolicyTest, OnnxInferenceModesAndLatency) {
   }
   EXPECT_GT(out_turn.cmd_vel[2], 0.35f);
 
-  // 4. Close front wall flips affordances[0] (clear_F) low
+  // 4. Close front wall (0.45 m) flips affordances[0] (clear_F) low
   std::vector<float> ego_wall(kEgoTotalSize, 0.0f);
   const size_t obs_off = static_cast<size_t>(2 * kEgoPlaneSize);
-  for (int ix = 21; ix < 25; ++ix) {
-    for (int iy = 12; iy <= 20; ++iy) {
+  for (int ix = 19; ix < 22; ++ix) {
+    for (int iy = 10; iy <= 22; ++iy) {
       ego_wall[obs_off + static_cast<size_t>(ix * kEgoSize + iy)] = 1.0f;
     }
   }
   std::array<float, kNumPolarRays> rays_wall = rays_clear;
   for (int idx : {33, 34, 35, 0, 1, 2, 3}) {
-    rays_wall[static_cast<size_t>(idx)] = 0.75f / kPolarMaxRange;
+    rays_wall[static_cast<size_t>(idx)] = 0.45f / kPolarMaxRange;
   }
   runner.reset_hidden();
   HlcOutput out_wall;
@@ -195,9 +195,9 @@ TEST(HlcPolicyTest, SafetyFilterClampsStairStrafeFrontWallAndSlew) {
   EXPECT_LE(stair_cmd[2], 0.45f + 1e-5f);  // Slew-limited from 0.0 -> +0.45
   EXPECT_LT(stair_cmd[0], 0.58f);
 
-  // 2. Front-cone collision shield zeroes forward vx at 0.40 m while allowing turn & reverse
+  // 2. Narrow front-cone collision shield zeroes forward vx at 0.30 m while allowing turn & reverse
   std::array<float, kNumPolarRays> rays_wall = rays_clear;
-  rays_wall[0] = 0.40f / kPolarMaxRange;
+  rays_wall[0] = 0.30f / kPolarMaxRange;
   const auto blk_fwd = hlc_policy::apply_safety_filter(
       {0.75f, 0.0f, 0.40f},
       {0.0f, 0.0f, 0.0f},
@@ -207,6 +207,33 @@ TEST(HlcPolicyTest, SafetyFilterClampsStairStrafeFrontWallAndSlew) {
       0.0f);
   EXPECT_FLOAT_EQ(blk_fwd[0], 0.0f);
   EXPECT_NEAR(blk_fwd[2], 0.40f, 1e-5f);
+
+  // Tight doorway walls at +/-20 deg (bins 2 and 34, 0.40 m away) do NOT brake forward vx
+  std::array<float, kNumPolarRays> rays_door = rays_clear;
+  rays_door[2] = 0.40f / kPolarMaxRange;
+  rays_door[34] = 0.40f / kPolarMaxRange;
+  const auto door_fwd = hlc_policy::apply_safety_filter(
+      {0.35f, 0.0f, 0.0f},
+      {0.35f, 0.0f, 0.0f},
+      ego_flat,
+      rays_door,
+      0.0f,
+      0.0f);
+  EXPECT_NEAR(door_fwd[0], 0.35f, 1e-5f);
+
+  // Passive side-flank collision shield zeroes positive vy into a left box (0.30 m)
+  // while keeping forward vx intact.
+  std::array<float, kNumPolarRays> rays_left = rays_clear;
+  rays_left[9] = 0.30f / kPolarMaxRange;
+  const auto left_scrape = hlc_policy::apply_safety_filter(
+      {0.50f, 0.25f, 0.0f},
+      {0.50f, 0.0f, 0.0f},
+      ego_flat,
+      rays_left,
+      0.0f,
+      0.0f);
+  EXPECT_NEAR(left_scrape[0], 0.50f, 1e-5f);
+  EXPECT_FLOAT_EQ(left_scrape[1], 0.0f);
 
   const auto blk_rev = hlc_policy::apply_safety_filter(
       {-0.30f, 0.0f, -0.40f},

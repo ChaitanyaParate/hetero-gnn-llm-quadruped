@@ -59,8 +59,10 @@ struct SafetyFilterConfig {
   float stair_max_vy = 0.15f;
   float stair_max_vw = 0.55f;
   float tilt_thresh_rad = 0.14f;     // ~8 deg roll/pitch engages stair governor
-  float front_slow_dist_m = 0.80f;   // Start braking positive vx below 0.80 m
-  float front_stop_dist_m = 0.45f;   // Clamp positive vx to 0 at <= 0.45 m
+  float front_slow_dist_m = 0.55f;   // Start braking positive vx below 0.55 m
+  float front_stop_dist_m = 0.32f;   // Clamp positive vx to 0 at <= 0.32 m
+  float side_slow_dist_m = 0.44f;    // Start braking lateral vy toward a side obstacle below 0.44 m
+  float side_stop_dist_m = 0.32f;    // Zero lateral vy into a side obstacle at <= 0.32 m
   float max_dvx_per_step = 0.35f;    // 3.5 m/s^2 @ 10 Hz
   float max_dvy_per_step = 0.22f;    // Prevents lateral stance whip
   float max_dvw_per_step = 0.45f;    // Prevents yaw whip on stair risers

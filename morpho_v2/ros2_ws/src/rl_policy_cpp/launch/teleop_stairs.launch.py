@@ -27,6 +27,15 @@ def generate_launch_description() -> LaunchDescription:
     use_fusion_arg = DeclareLaunchArgument("use_fusion", default_value="true")
     use_hlc_arg = DeclareLaunchArgument("use_hlc", default_value="false")
     hlc_mode_arg = DeclareLaunchArgument("hlc_mode", default_value="STOP")
+    use_llm_arg = DeclareLaunchArgument("use_llm", default_value="false")
+    llm_model_arg = DeclareLaunchArgument("llm_model", default_value="qwen2.5:3b")
+    map_path_arg = DeclareLaunchArgument(
+        "map_path",
+        default_value=(
+            "/wpf/Programming/Python/Deep_Learning/Relational_Bias_for_Morphological_Generalization/"
+            "morpho_v2/maps/apartment_map.json"
+        ),
+    )
 
     mujoco_node = Node(
         package="mujoco_sim_cpp",
@@ -95,6 +104,20 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
     )
 
+    llm_node = Node(
+        package="llm_planner_py",
+        executable="llm_planner_node",
+        name="llm_planner_node",
+        condition=IfCondition(LaunchConfiguration("use_llm")),
+        parameters=[
+            {
+                "model": LaunchConfiguration("llm_model"),
+                "map_path": LaunchConfiguration("map_path"),
+            }
+        ],
+        output="screen",
+    )
+
     rviz_node = Node(
         package="rviz2",
         executable="rviz2",
@@ -118,12 +141,16 @@ def generate_launch_description() -> LaunchDescription:
             use_fusion_arg,
             use_hlc_arg,
             hlc_mode_arg,
+            use_llm_arg,
+            llm_model_arg,
+            map_path_arg,
             mujoco_node,
             elevation_node,
             policy_node,
             yolo_node,
             fusion_node,
             hlc_node,
+            llm_node,
             rviz_node,
         ]
     )

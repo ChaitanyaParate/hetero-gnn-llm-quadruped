@@ -102,11 +102,16 @@ def compute_hlc_mode_reward(
     v_speed = jnp.sqrt(v_xy_sq + 1.0e-8)
     vw_sq = vw_new * vw_new
 
-    # Mode 0: STOP (tight stillness deadband + strong command penalty)
-    r_stop = 2.5 * jnp.exp(-(v_xy_sq + 0.5 * vw_sq) / 0.02) - 1.5 * jnp.sum(jnp.square(cmd))
+    # Mode 0: STOP (crisp zero-creep stop)
+    r_stop = (
+        3.0 * jnp.exp(-(v_xy_sq + 0.5 * vw_sq) / 0.015)
+        - 3.0 * jnp.sum(jnp.square(cmd))
+        - 1.5 * jnp.sum(jnp.abs(cmd))
+    )
 
-    # Mode 1: MOVE_DIR (penalize yaw spinning & lateral drift when clear; reward safe detour when blocked)
-    des_ang = jnp.arctan2(des_dy, des_dx) % (2.0 * jnp.pi)
+    # Mode 1: MOVE_DIR (zero crab-walk bias + smooth heading curving + asymmetric open-gap corner dodging)
+    des_ang_signed = jnp.arctan2(des_dy, des_dx)
+    des_ang = des_ang_signed % (2.0 * jnp.pi)
     des_r_idx = (
         jnp.round(des_ang / (2.0 * jnp.pi / NUM_POLAR_RAYS)).astype(jnp.int32) % NUM_POLAR_RAYS
     )
@@ -114,18 +119,47 @@ def compute_hlc_mode_reward(
     des_speed = jnp.maximum(0.70 * spd_scale, 0.25)
     v_proj = vx_new * des_dx + vy_new * des_dy
     v_ortho = -vx_new * des_dy + vy_new * des_dx
-    open_straight = (des_clear >= 1.3) & (obs_dist_new >= 0.65)
-    r_move_clear = 3.0 * jnp.clip(v_proj / des_speed, -0.5, 1.0) - open_straight.astype(
-        jnp.float32
-    ) * (1.2 * vw_sq + 0.6 * v_ortho * v_ortho)
-    r_move_blocked = 1.5 * jnp.clip(
-        (obs_dist_new - obs_dist_prev) / 0.08, -1.0, 1.0
-    ) + 0.8 * jnp.clip(jnp.abs(vw_new) / 0.7, 0.0, 1.0)
-    r_move = jnp.where(des_clear >= 1.1, r_move_clear, r_move_blocked)
+    des_vw_align = jnp.where(des_dx > 0.25, jnp.clip(1.2 * des_ang_signed, -0.65, 0.65), 0.0)
+    open_align = ((des_clear >= 0.85) & (obs_dist_new >= 0.42)).astype(jnp.float32)
+    is_tight = (obs_dist_new >= 0.26) & (obs_dist_new <= 0.65) & (des_clear >= 0.55)
+    r_move_clear = (
+        3.0 * jnp.clip(v_proj / des_speed, -0.5, 1.0)
+        + 0.9 * is_tight.astype(jnp.float32) * jnp.clip(v_proj / des_speed, 0.0, 1.0)
+        - 2.5 * v_ortho * v_ortho
+        + 0.8 * open_align * jnp.exp(-jnp.square(vw_new - des_vw_align) / 0.10)
+        - 1.2 * open_align * jnp.square(vw_new - des_vw_align)
+    )
 
-    # Mode 2: TURN (clean in-place rotation)
+    # Blocked ahead: steer/slide toward the more open front flank (learns symmetric left/right dodging!)
+    left_bins = (des_r_idx + jnp.array([2, 3, 4, 5], dtype=jnp.int32)) % NUM_POLAR_RAYS
+    right_bins = (des_r_idx + jnp.array([-2, -3, -4, -5], dtype=jnp.int32)) % NUM_POLAR_RAYS
+    left_open = jnp.mean(clean_ranges[left_bins])
+    right_open = jnp.mean(clean_ranges[right_bins])
+    gap_diff = left_open - right_open
+    open_sign = jnp.where(gap_diff > 0.15, 1.0, jnp.where(gap_diff < -0.15, -1.0, 0.0))
+    has_open_side = jnp.abs(open_sign) > 0.5
+    slide_dx = -des_dy * open_sign
+    slide_dy = des_dx * open_sign
+    v_slide = vx_new * slide_dx + vy_new * slide_dy
+    r_evade_gap = (
+        1.6 * jnp.clip(v_slide / 0.35, -0.5, 1.0)
+        + 1.2 * jnp.clip((vw_new * open_sign) / 0.60, -0.5, 1.0)
+        + 0.6 * jnp.clip((obs_dist_new - obs_dist_prev) / 0.06, -1.0, 1.0)
+    )
+    r_evade_sym = (
+        1.0 * jnp.clip((obs_dist_new - obs_dist_prev) / 0.06, -1.0, 1.0)
+        + 0.8 * jnp.clip(jnp.abs(vw_new) / 0.70, 0.0, 1.0)
+    )
+    r_move_blocked = jnp.where(has_open_side, r_evade_gap, r_evade_sym)
+    r_move = jnp.where(des_clear >= 0.62, r_move_clear, r_move_blocked)
+
+    # Mode 2: TURN (true in-place rotation, zero backward/lateral drift)
     des_wz = des_turn * 0.85 * spd_scale
-    r_turn = 2.5 * jnp.exp(-jnp.square(vw_new - des_wz) / 0.08) - 1.5 * v_xy_sq
+    r_turn = (
+        3.0 * jnp.exp(-jnp.square(vw_new - des_wz) / 0.06)
+        - 3.5 * v_xy_sq
+        - 1.2 * (jnp.abs(cmd[0]) + jnp.abs(cmd[1]))
+    )
 
     # Mode 3: CLIMB_STAIRS (steer onto nearest stair & ascend straight)
     on_stair_b = on_stair > 0.5
@@ -142,12 +176,14 @@ def compute_hlc_mode_reward(
         - 0.9 * straight_st.astype(jnp.float32) * vw_sq
     )
 
-    # Mode 4: EXPLORE (visit new cells + straight forward progress in open hallways)
-    front_clear = jnp.min(clean_ranges[idx_f]) >= 1.6
-    open_exp = front_clear & (obs_dist_new >= 0.70)
+    # Mode 4: EXPLORE (visit new cells + thread narrow openings + straight in open space)
+    front_clear = clean_ranges[0] >= 0.80
+    open_exp = front_clear & (obs_dist_new >= 0.42)
+    tight_exp = (obs_dist_new >= 0.26) & (obs_dist_new <= 0.65) & (clean_ranges[0] >= 0.60)
     r_explore = (
         2.5 * is_new_cell.astype(jnp.float32)
         + 0.8 * jnp.clip(vx_new / jnp.maximum(0.75 * spd_scale, 0.25), 0.0, 1.0)
+        + 0.6 * tight_exp.astype(jnp.float32) * jnp.clip(vx_new / 0.5, 0.0, 1.0)
         - 0.7 * open_exp.astype(jnp.float32) * vw_sq
     )
 
@@ -232,10 +268,10 @@ def _finalize_map(
         stair_dist = np.full((WORLD_NX, WORLD_NY), 10.0, dtype=np.float32)
         stair_dir = np.zeros((WORLD_NX, WORLD_NY, 2), dtype=np.float32)
 
-    # Safe spawn cells (clear >= 0.55 m from any obstacle)
-    safe_ix, safe_iy = np.where(obs_dist >= 0.55)
+    # Safe spawn cells (clear >= 0.38 m from any obstacle so narrow approaches are practiced)
+    safe_ix, safe_iy = np.where(obs_dist >= 0.38)
     if len(safe_ix) == 0:
-        safe_ix, safe_iy = np.where(obs_dist >= 0.30)
+        safe_ix, safe_iy = np.where(obs_dist >= 0.25)
     idx = rng.integers(0, len(safe_ix), size=MAX_SPAWNS_PER_MAP)
     sel_x = safe_ix[idx]
     sel_y = safe_iy[idx]
@@ -280,13 +316,13 @@ def _generate_procedural_map(
     grid_z = np.zeros((WORLD_NX, WORLD_NY), dtype=np.float32)
     grid_cls = np.full((WORLD_NX, WORLD_NY), CLS_FLAT, dtype=np.uint8)
 
-    # 1. Room divider walls with wide navigable doorways (1.5-2.6 m)
+    # 1. Room divider walls with tight navigable doorways (55% narrow 0.90-1.35 m, 45% medium 1.35-1.90 m)
     n_walls = int(rng.integers(1, 4))
     for _ in range(n_walls):
+        door_hw = float(rng.uniform(0.45, 0.675)) if rng.random() < 0.55 else float(rng.uniform(0.675, 0.95))
         if rng.random() < 0.6:
             wx = float(rng.uniform(-5.5, 8.5))
             door_y = float(rng.uniform(-5.0, 5.0))
-            door_hw = float(rng.uniform(0.85, 1.35))
             _fill_rect_world(grid_z, grid_cls, wx, -8.1, 0.14, max(0.2, (door_y - door_hw + 8.1)), 1.4, CLS_OBSTACLE, True)
             if door_y + door_hw < 7.8:
                 _fill_rect_world(
@@ -296,7 +332,6 @@ def _generate_procedural_map(
         else:
             wy = float(rng.uniform(-4.5, 4.5))
             door_x = float(rng.uniform(-5.5, 9.0))
-            door_hw = float(rng.uniform(0.85, 1.35))
             if door_x - door_hw > -9.6:
                 _fill_rect_world(
                     grid_z, grid_cls, 0.5 * (-10.0 + (door_x - door_hw)), wy,
@@ -307,6 +342,25 @@ def _generate_procedural_map(
                     grid_z, grid_cls, 0.5 * ((door_x + door_hw) + 14.0), wy,
                     0.5 * (14.0 - (door_x + door_hw)), 0.14, 1.4, CLS_OBSTACLE, True
                 )
+
+    # 1b. Narrow slalom pinch gates (1-3 traversable 0.92-1.28 m gaps between paired boxes)
+    n_gates = int(rng.integers(1, 4))
+    for _ in range(n_gates):
+        gx = float(rng.uniform(-7.0, 10.5))
+        gy = float(rng.uniform(-5.2, 5.2))
+        gap_hw = float(rng.uniform(0.46, 0.64))
+        bh = float(rng.uniform(0.35, 0.60))
+        bw = float(rng.uniform(0.32, 0.55))
+        if rng.random() < 0.5:
+            # Vertical gap (open along Y, walls separated along Y)
+            _fill_rect_world(grid_z, grid_cls, gx, gy, bw, gap_hw + 0.05, 0.0, CLS_FLAT, True)
+            _fill_rect_world(grid_z, grid_cls, gx, gy + gap_hw + bh, bw, bh, 1.0, CLS_OBSTACLE, True)
+            _fill_rect_world(grid_z, grid_cls, gx, gy - gap_hw - bh, bw, bh, 1.0, CLS_OBSTACLE, True)
+        else:
+            # Horizontal gap (open along X, walls separated along X)
+            _fill_rect_world(grid_z, grid_cls, gx, gy, gap_hw + 0.05, bw, 0.0, CLS_FLAT, True)
+            _fill_rect_world(grid_z, grid_cls, gx + gap_hw + bh, gy, bh, bw, 1.0, CLS_OBSTACLE, True)
+            _fill_rect_world(grid_z, grid_cls, gx - gap_hw - bh, gy, bh, bw, 1.0, CLS_OBSTACLE, True)
 
     # 2. Random U-traps (teaches GRU dead-end escape)
     if rng.random() < 0.65:
@@ -408,11 +462,11 @@ class HlcEnvConfig:
     grid_z_noise_std: float = 0.02
     grid_drop_prob: float = 0.05
 
-    # Reward weights (zero-goal, mode-conditioned)
+    # Reward weights (zero-goal, mode-conditioned, tight close-hug obstacle margin)
     w_alive: float = 0.20
     w_collision: float = -15.0
-    w_obs_margin: float = -2.5
-    obs_margin_thresh: float = 0.65
+    w_obs_margin: float = -1.2
+    obs_margin_thresh: float = 0.36
     w_smooth: float = -0.15
 
 
@@ -483,9 +537,9 @@ class HlcSurrogateEnv:
             POLAR_MAX_RANGE / POLAR_MARCH_STEPS
         )  # (40,)
 
-        # 5-point oriented rectangular robot footprint (0.82 m x 0.52 m)
-        self._fp_lx = jnp.array([0.0, 0.36, -0.36, 0.28, 0.28, -0.28, -0.28], dtype=jnp.float32)
-        self._fp_ly = jnp.array([0.0, 0.0, 0.0, 0.22, -0.22, 0.22, -0.22], dtype=jnp.float32)
+        # 7-point oriented rectangular robot footprint (true ANYmal-C body envelope)
+        self._fp_lx = jnp.array([0.0, 0.34, -0.34, 0.26, 0.26, -0.26, -0.26], dtype=jnp.float32)
+        self._fp_ly = jnp.array([0.0, 0.0, 0.0, 0.21, -0.21, 0.21, -0.21], dtype=jnp.float32)
 
         # Affordance sector masks
         self._idx_f = jnp.array([33, 34, 35, 0, 1, 2, 3], dtype=jnp.int32)
@@ -516,18 +570,19 @@ class HlcSurrogateEnv:
 
         onehot = jax.nn.one_hot(mode, 5, dtype=jnp.float32)
 
-        # Canonical & continuous directions biased forward so MOVE_DIR tests obstacle dodging cleanly
-        k_du, k_da = jax.random.split(k_dir, 2)
-        ang = jnp.where(
-            jax.random.uniform(k_du, ()) < 0.50,
-            jnp.float32(0.0),
-            jax.random.uniform(k_da, (), minval=-jnp.pi, maxval=jnp.pi),
-        )
+        # 35% straight ahead, 40% forward steering cone (+/-70 deg), 25% full 360 deg
+        k_du, k_dc, k_da = jax.random.split(k_dir, 3)
+        u_dir = jax.random.uniform(k_du, ())
+        ang_cone = jax.random.uniform(k_dc, (), minval=-1.22, maxval=1.22)
+        ang_full = jax.random.uniform(k_da, (), minval=-jnp.pi, maxval=jnp.pi)
+        ang = jnp.where(u_dir < 0.35, jnp.float32(0.0), jnp.where(u_dir < 0.75, ang_cone, ang_full))
         des_dx = jnp.where(mode == MODE_MOVE_DIR, jnp.cos(ang), 0.0)
         des_dy = jnp.where(mode == MODE_MOVE_DIR, jnp.sin(ang), 0.0)
 
-        turn_s = jnp.where(jax.random.uniform(k_trn, ()) < 0.5, -1.0, 1.0)
-        des_turn = jnp.where(mode == MODE_TURN, turn_s, 0.0)
+        k_ts, k_tm = jax.random.split(k_trn, 2)
+        turn_s = jnp.where(jax.random.uniform(k_ts, ()) < 0.5, -1.0, 1.0)
+        turn_m = jax.random.uniform(k_tm, (), minval=0.55, maxval=1.00)
+        des_turn = jnp.where(mode == MODE_TURN, turn_s * turn_m, 0.0)
         spd = jnp.where(
             mode == MODE_STOP,
             0.0,
@@ -601,10 +656,10 @@ class HlcSurrogateEnv:
         ego_grid = jnp.stack([ch0, ch1, ch2], axis=-1).astype(jnp.float32)
 
         # 3. Ground-truth 8-D LLM Spatial Affordance targets (computed from CLEAN geometry)
-        clear_f = (jnp.min(clean_ranges[self._idx_f]) >= 1.2).astype(jnp.float32)
-        clear_l = (jnp.min(clean_ranges[self._idx_l]) >= 1.2).astype(jnp.float32)
-        clear_r = (jnp.min(clean_ranges[self._idx_r]) >= 1.2).astype(jnp.float32)
-        clear_b = (jnp.min(clean_ranges[self._idx_b]) >= 1.2).astype(jnp.float32)
+        clear_f = (jnp.min(clean_ranges[self._idx_f]) >= 0.75).astype(jnp.float32)
+        clear_l = (jnp.min(clean_ranges[self._idx_l]) >= 0.75).astype(jnp.float32)
+        clear_r = (jnp.min(clean_ranges[self._idx_r]) >= 0.75).astype(jnp.float32)
+        clear_b = (jnp.min(clean_ranges[self._idx_b]) >= 0.75).astype(jnp.float32)
 
         is_vis_stair = (cell_cls == CLS_STAIR) & (~shadowed)
         stair_f = jnp.any(is_vis_stair & self._stair_cone_f).astype(jnp.float32)
@@ -614,7 +669,7 @@ class HlcSurrogateEnv:
         mode = jnp.argmax(intent[:5])
         des_ang = jnp.arctan2(intent[6], intent[5]) % (2.0 * jnp.pi)
         des_r_idx = jnp.round(des_ang / (2.0 * jnp.pi / NUM_POLAR_RAYS)).astype(jnp.int32) % NUM_POLAR_RAYS
-        move_blocked = (mode == MODE_MOVE_DIR) & (clean_ranges[des_r_idx] < 1.0)
+        move_blocked = (mode == MODE_MOVE_DIR) & (clean_ranges[des_r_idx] < 0.55)
         boxed_in = (clear_f < 0.5) & (clear_l < 0.5) & (clear_r < 0.5)
         blocked = (move_blocked | boxed_in).astype(jnp.float32)
         affordance_target = jnp.array(
@@ -762,7 +817,7 @@ class HlcSurrogateEnv:
         ix_c, iy_c = self._world_to_idx(x_new, y_new)
 
         obs_dist = obs_dist_map[ix_c, iy_c]
-        collided = jnp.any(wc_map[fp_ix, fp_iy] == CLS_OBSTACLE) | (obs_dist < 0.28)
+        collided = jnp.any(wc_map[fp_ix, fp_iy] == CLS_OBSTACLE) | (obs_dist < 0.24)
         z_new = jnp.where(collided, state.z, wz_map[ix_c, iy_c])
         on_stair = wc_map[ix_c, iy_c] == CLS_STAIR
 
@@ -815,9 +870,9 @@ class HlcSurrogateEnv:
             idx_f=self._idx_f,
         )
 
-        # Shared safety & smoothness (soft obstacle margin excludes climbable stairs!)
+        # Shared safety & smoothness (tight soft obstacle margin excludes climbable stairs!)
         near_obs = (obs_dist < self.cfg.obs_margin_thresh).astype(jnp.float32)
-        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.22) * near_obs
+        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.12) * near_obs
         r_smooth = self.cfg.w_smooth * jnp.sum(jnp.square(cmd - state.prev_cmd))
         r_coll = jnp.where(collided, jnp.float32(self.cfg.w_collision), jnp.float32(0.0))
 

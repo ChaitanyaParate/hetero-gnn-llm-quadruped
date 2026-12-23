@@ -378,9 +378,9 @@ std::array<float, 3> apply_safety_filter(
     }
   }
 
-  // 3. Front-Cone Collision Shield (never blocks turning or backing out)
+  // 3. Narrow Front-Cone Collision Shield (+/-10 deg so side doorframes never brake doorway entry)
   if (vx > 0.0f) {
-    constexpr std::array<int, 7> kFrontBins = {33, 34, 35, 0, 1, 2, 3};
+    constexpr std::array<int, 3> kFrontBins = {35, 0, 1};
     float front_min_m = kPolarMaxRange;
     for (int bin : kFrontBins) {
       front_min_m = std::min(front_min_m, polar_rays[static_cast<size_t>(bin)] * kPolarMaxRange);
@@ -389,6 +389,27 @@ std::array<float, 3> apply_safety_filter(
       const float denom = std::max(cfg.front_slow_dist_m - cfg.front_stop_dist_m, 0.05f);
       const float scale = std::clamp((front_min_m - cfg.front_stop_dist_m) / denom, 0.0f, 1.0f);
       vx *= scale;
+    }
+  }
+
+  // 3b. Passive Side-Flank Collision Shield (clamps unsafe lateral vy into walls; never adds velocity)
+  {
+    constexpr std::array<int, 7> kLeftBins = {6, 7, 8, 9, 10, 11, 12};
+    constexpr std::array<int, 7> kRightBins = {24, 25, 26, 27, 28, 29, 30};
+    float left_min_m = kPolarMaxRange;
+    float right_min_m = kPolarMaxRange;
+    for (int bin : kLeftBins) {
+      left_min_m = std::min(left_min_m, polar_rays[static_cast<size_t>(bin)] * kPolarMaxRange);
+    }
+    for (int bin : kRightBins) {
+      right_min_m = std::min(right_min_m, polar_rays[static_cast<size_t>(bin)] * kPolarMaxRange);
+    }
+    const float side_denom = std::max(cfg.side_slow_dist_m - cfg.side_stop_dist_m, 0.05f);
+    if (vy > 0.0f && left_min_m < cfg.side_slow_dist_m) {
+      vy *= std::clamp((left_min_m - cfg.side_stop_dist_m) / side_denom, 0.0f, 1.0f);
+    }
+    if (vy < 0.0f && right_min_m < cfg.side_slow_dist_m) {
+      vy *= std::clamp((right_min_m - cfg.side_stop_dist_m) / side_denom, 0.0f, 1.0f);
     }
   }
 

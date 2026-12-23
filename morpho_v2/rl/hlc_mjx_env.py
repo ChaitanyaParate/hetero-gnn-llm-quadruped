@@ -319,7 +319,7 @@ class HlcMjxEnv:
         ix_c, iy_c = sh._world_to_idx(x_new, y_new)
 
         obs_dist = obs_dist_map[ix_c, iy_c]
-        fp_collided = jnp.any(wc_map[fp_ix, fp_iy] == CLS_OBSTACLE) | (obs_dist < 0.28)
+        fp_collided = jnp.any(wc_map[fp_ix, fp_iy] == CLS_OBSTACLE) | (obs_dist < 0.24)
         collided = any_crash | fp_collided
         fell = any_fell & (~collided)
         terminated_bool = any_term | fp_collided
@@ -392,7 +392,7 @@ class HlcMjxEnv:
         )
 
         near_obs = (obs_dist < self.cfg.obs_margin_thresh).astype(jnp.float32)
-        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.22) * near_obs
+        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.12) * near_obs
         r_smooth = self.cfg.w_smooth * jnp.sum(jnp.square(cmd - state.prev_cmd))
         r_term = jnp.where(
             collided,

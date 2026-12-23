@@ -221,15 +221,18 @@ void HlcPolicyNode::on_intent(const std_msgs::msg::String::SharedPtr msg) {
         msg->data.c_str());
     return;
   }
+  const bool mode_changed = (next.mode != intent_.mode);
   intent_ = next;
-  RCLCPP_INFO(
-      this->get_logger(),
-      "HLC intent -> %s (dx=%.2f, dy=%.2f, turn=%.2f, speed=%.2f)",
-      HlcIntent::mode_name(intent_.mode),
-      static_cast<double>(intent_.des_dx),
-      static_cast<double>(intent_.des_dy),
-      static_cast<double>(intent_.des_turn),
-      static_cast<double>(intent_.speed_scale));
+  if (mode_changed) {
+    RCLCPP_INFO(
+        this->get_logger(),
+        "HLC intent -> %s (dx=%.2f, dy=%.2f, turn=%.2f, speed=%.2f)",
+        HlcIntent::mode_name(intent_.mode),
+        static_cast<double>(intent_.des_dx),
+        static_cast<double>(intent_.des_dy),
+        static_cast<double>(intent_.des_turn),
+        static_cast<double>(intent_.speed_scale));
+  }
 }
 
 void HlcPolicyNode::control_step() {

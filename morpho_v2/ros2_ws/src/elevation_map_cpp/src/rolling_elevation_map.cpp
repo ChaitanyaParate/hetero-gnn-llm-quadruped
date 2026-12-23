@@ -126,9 +126,10 @@ void RollingElevationMap::update_points(const std::vector<Eigen::Vector3f>& worl
       vertical_wall_[c_idx] = 0;
       if (count > 0) {
         std::sort(blk_vals.begin(), blk_vals.begin() + static_cast<std::ptrdiff_t>(count));
-        if (count >= 2 && (blk_vals[count - 1] - blk_vals[0]) > 0.30f) {
-          // Preserve vertical wall/obstacle faces (>30 cm jump inside one 15 cm cell)
-          // instead of median-erasing them down to floor height.
+        if (count >= 2 && (blk_vals[count - 1] - blk_vals[0]) > 0.42f) {
+          // Preserve vertical wall/obstacle faces (>42 cm jump inside one 15 cm cell)
+          // instead of median-erasing them down to floor height, while keeping <=36 cm
+          // inverted-pit rims climbable.
           z_map_[c_idx] = blk_vals[count - 1];
           vertical_wall_[c_idx] = 1;
         } else {
@@ -176,10 +177,9 @@ void RollingElevationMap::classify_traversability() {
   const int g_sz = grid_size_;
   std::fill(cls_map_.begin(), cls_map_.end(), CellClass::Unknown);
 
-  // 1. Precompute blocked cells: vertical wall faces (>30 cm jump inside a 15 cm cell)
-  //    or wall-top cliff rims (>35 cm drop to any 4-connected neighbor).
-  //    Climbable stairs adjacent to taller guard walls have z_stair - z_wall < 0, so
-  //    stairs are never flagged as blocked.
+  // 1. Precompute blocked cells: vertical wall faces (>42 cm jump inside a 15 cm cell)
+  //    or wall-top cliff rims (>45 cm drop to any 4-connected neighbor).
+  //    Climbable stairs and 0.36 m pit rims stay unblocked.
   constexpr std::array<std::pair<int, int>, 4> kDirs = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
   std::vector<uint8_t> blocked_cell(static_cast<size_t>(g_sz * g_sz), 0);
   for (int gx = 0; gx < g_sz; ++gx) {
@@ -200,7 +200,7 @@ void RollingElevationMap::classify_traversability() {
           continue;
         }
         const float zn = z_map_[static_cast<size_t>(nx * g_sz + ny)];
-        if (std::isfinite(zn) && (zv - zn) > 0.35f) {
+        if (std::isfinite(zn) && (zv - zn) > 0.45f) {
           blocked_cell[idx] = 1;
           break;
         }
