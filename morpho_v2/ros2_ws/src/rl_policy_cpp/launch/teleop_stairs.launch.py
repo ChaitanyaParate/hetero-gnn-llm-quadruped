@@ -25,6 +25,8 @@ def generate_launch_description() -> LaunchDescription:
     camera_rate_hz_arg = DeclareLaunchArgument("camera_rate_hz", default_value="50.0")
     use_yolo_arg = DeclareLaunchArgument("use_yolo", default_value="true")
     use_fusion_arg = DeclareLaunchArgument("use_fusion", default_value="true")
+    use_hlc_arg = DeclareLaunchArgument("use_hlc", default_value="false")
+    hlc_mode_arg = DeclareLaunchArgument("hlc_mode", default_value="STOP")
 
     mujoco_node = Node(
         package="mujoco_sim_cpp",
@@ -80,6 +82,19 @@ def generate_launch_description() -> LaunchDescription:
         output="screen",
     )
 
+    hlc_node = Node(
+        package="hlc_policy_cpp",
+        executable="hlc_policy_node",
+        name="hlc_policy_node",
+        condition=IfCondition(LaunchConfiguration("use_hlc")),
+        parameters=[
+            {
+                "default_mode": LaunchConfiguration("hlc_mode"),
+            }
+        ],
+        output="screen",
+    )
+
     rviz_node = Node(
         package="rviz2",
         executable="rviz2",
@@ -101,11 +116,14 @@ def generate_launch_description() -> LaunchDescription:
             camera_rate_hz_arg,
             use_yolo_arg,
             use_fusion_arg,
+            use_hlc_arg,
+            hlc_mode_arg,
             mujoco_node,
             elevation_node,
             policy_node,
             yolo_node,
             fusion_node,
+            hlc_node,
             rviz_node,
         ]
     )

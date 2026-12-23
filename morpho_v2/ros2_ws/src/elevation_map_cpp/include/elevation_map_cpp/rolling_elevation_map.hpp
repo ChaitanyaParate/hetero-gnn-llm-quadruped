@@ -23,6 +23,12 @@ struct ScanConfig {
   float nominal_base_z = 0.53f;
 };
 
+struct EgoGridConfig {
+  int size = 33;
+  float resolution = 0.15f;
+  float z_scale = 1.5f;
+};
+
 class RollingElevationMap {
  public:
   explicit RollingElevationMap(int grid_size = 35,
@@ -39,6 +45,16 @@ class RollingElevationMap {
                                         float robot_z,
                                         float robot_yaw,
                                         const ScanConfig& cfg = ScanConfig{}) const;
+
+  // Returns flat NCHW [3, size, size] yaw-aligned ego grid matching hlc_env.py / high_level_hlc.onnx:
+  //   Ch0: clamp((z - z_ref) / z_scale, -1, 1)  (unknown -> 0.0)
+  //   Ch1: Stair mask (1.0 or 0.0)              (unknown -> 0.0)
+  //   Ch2: Obstacle=1.0 / Unknown=0.5 / Free=0.0
+  std::vector<float> extract_ego_grid(float robot_x,
+                                      float robot_y,
+                                      float robot_z,
+                                      float robot_yaw,
+                                      const EgoGridConfig& cfg = EgoGridConfig{}) const;
 
   int grid_size() const { return grid_size_; }
   int half() const { return half_; }
@@ -72,6 +88,7 @@ class RollingElevationMap {
   // Row-major [x * size + y] matching demo_stairs_avoidance.py
   std::vector<float> fine_z_map_;
   std::vector<float> z_map_;
+  std::vector<uint8_t> vertical_wall_;
   std::vector<CellClass> cls_map_;
 };
 

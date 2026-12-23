@@ -7,13 +7,14 @@
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "sensor_msgs/msg/point_field.hpp"
+#include "std_msgs/msg/multi_array_dimension.hpp"
 #include "tf2/exceptions.h"
 
 namespace elevation_map {
 
 ElevationMapNode::ElevationMapNode()
     : Node("elevation_map_node"),
-      map_(this->declare_parameter<int>("grid_size", 35),
+      map_(this->declare_parameter<int>("grid_size", 47),
            static_cast<float>(this->declare_parameter<double>("resolution", 0.15)),
            this->declare_parameter<int>("fine_factor", 3)) {
   odom_frame_ = this->declare_parameter<std::string>("odom_frame", "odom");
@@ -36,6 +37,8 @@ ElevationMapNode::ElevationMapNode()
 
   heightscan_pub_ =
       this->create_publisher<std_msgs::msg::Float32MultiArray>("/elevation_map/heightscan", 10);
+  ego_grid_pub_ =
+      this->create_publisher<std_msgs::msg::Float32MultiArray>("/elevation_map/ego_grid", 10);
   trav_pub_ =
       this->create_publisher<nav_msgs::msg::OccupancyGrid>("/elevation_map/traversability", 10);
   grid_cloud_pub_ =
@@ -159,6 +162,24 @@ void ElevationMapNode::publish_heightscan() {
   std_msgs::msg::Float32MultiArray msg;
   msg.data = map_.extract_heightscan(robot_x_, robot_y_, robot_z_, robot_yaw_, scan_cfg_);
   heightscan_pub_->publish(msg);
+
+  // Publish yaw-aligned NCHW [3, 33, 33] ego grid at half rate (25 Hz) for hlc_policy_cpp
+  if ((heightscan_tick_++ % 2) == 0) {
+    std_msgs::msg::Float32MultiArray ego_msg;
+    ego_msg.data = map_.extract_ego_grid(robot_x_, robot_y_, robot_z_, robot_yaw_, ego_cfg_);
+    ego_msg.layout.dim.resize(3);
+    const uint32_t sz = static_cast<uint32_t>(ego_cfg_.size);
+    ego_msg.layout.dim[0].label = "channels";
+    ego_msg.layout.dim[0].size = 3u;
+    ego_msg.layout.dim[0].stride = 3u * sz * sz;
+    ego_msg.layout.dim[1].label = "x";
+    ego_msg.layout.dim[1].size = sz;
+    ego_msg.layout.dim[1].stride = sz * sz;
+    ego_msg.layout.dim[2].label = "y";
+    ego_msg.layout.dim[2].size = sz;
+    ego_msg.layout.dim[2].stride = sz;
+    ego_grid_pub_->publish(ego_msg);
+  }
 }
 
 void ElevationMapNode::publish_traversability_and_cloud(const rclcpp::Time& stamp) {

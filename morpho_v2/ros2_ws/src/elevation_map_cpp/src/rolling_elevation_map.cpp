@@ -21,6 +21,7 @@ RollingElevationMap::RollingElevationMap(int grid_size,
   const float nan = std::numeric_limits<float>::quiet_NaN();
   fine_z_map_.assign(static_cast<size_t>(fine_size_ * fine_size_), nan);
   z_map_.assign(static_cast<size_t>(grid_size_ * grid_size_), nan);
+  vertical_wall_.assign(static_cast<size_t>(grid_size_ * grid_size_), 0);
   cls_map_.assign(static_cast<size_t>(grid_size_ * grid_size_), CellClass::Unknown);
 }
 
@@ -121,13 +122,22 @@ void RollingElevationMap::update_points(const std::vector<Eigen::Vector3f>& worl
           }
         }
       }
+      const size_t c_idx = static_cast<size_t>(gx * g_sz + gy);
+      vertical_wall_[c_idx] = 0;
       if (count > 0) {
         std::sort(blk_vals.begin(), blk_vals.begin() + static_cast<std::ptrdiff_t>(count));
-        const size_t mid = count / 2;
-        z_map_[static_cast<size_t>(gx * g_sz + gy)] =
-            (count % 2 == 1) ? blk_vals[mid] : 0.5f * (blk_vals[mid - 1] + blk_vals[mid]);
+        if (count >= 2 && (blk_vals[count - 1] - blk_vals[0]) > 0.30f) {
+          // Preserve vertical wall/obstacle faces (>30 cm jump inside one 15 cm cell)
+          // instead of median-erasing them down to floor height.
+          z_map_[c_idx] = blk_vals[count - 1];
+          vertical_wall_[c_idx] = 1;
+        } else {
+          const size_t mid = count / 2;
+          z_map_[c_idx] =
+              (count % 2 == 1) ? blk_vals[mid] : 0.5f * (blk_vals[mid - 1] + blk_vals[mid]);
+        }
       } else {
-        z_map_[static_cast<size_t>(gx * g_sz + gy)] = nan;
+        z_map_[c_idx] = nan;
       }
     }
   }
@@ -166,7 +176,39 @@ void RollingElevationMap::classify_traversability() {
   const int g_sz = grid_size_;
   std::fill(cls_map_.begin(), cls_map_.end(), CellClass::Unknown);
 
-  // 1. Gap-tolerant 4-connected BFS reachability from robot footprint patch
+  // 1. Precompute blocked cells: vertical wall faces (>30 cm jump inside a 15 cm cell)
+  //    or wall-top cliff rims (>35 cm drop to any 4-connected neighbor).
+  //    Climbable stairs adjacent to taller guard walls have z_stair - z_wall < 0, so
+  //    stairs are never flagged as blocked.
+  constexpr std::array<std::pair<int, int>, 4> kDirs = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+  std::vector<uint8_t> blocked_cell(static_cast<size_t>(g_sz * g_sz), 0);
+  for (int gx = 0; gx < g_sz; ++gx) {
+    for (int gy = 0; gy < g_sz; ++gy) {
+      const size_t idx = static_cast<size_t>(gx * g_sz + gy);
+      const float zv = z_map_[idx];
+      if (!std::isfinite(zv)) {
+        continue;
+      }
+      if (vertical_wall_[idx] != 0) {
+        blocked_cell[idx] = 1;
+        continue;
+      }
+      for (const auto& [dx, dy] : kDirs) {
+        const int nx = gx + dx;
+        const int ny = gy + dy;
+        if (nx < 0 || nx >= g_sz || ny < 0 || ny >= g_sz) {
+          continue;
+        }
+        const float zn = z_map_[static_cast<size_t>(nx * g_sz + ny)];
+        if (std::isfinite(zn) && (zv - zn) > 0.35f) {
+          blocked_cell[idx] = 1;
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Gap-tolerant 4-connected BFS reachability from robot footprint patch
   //    Direct neighbor: |dz| <= 0.24 m | Bridge 1 NaN ring gap: |dz| <= 0.26 m
   std::vector<uint8_t> visited(static_cast<size_t>(g_sz * g_sz), 0);
   std::queue<std::pair<int, int>> q;
@@ -175,14 +217,14 @@ void RollingElevationMap::classify_traversability() {
   for (int rx = std::max(0, c - 2); rx <= std::min(g_sz - 1, c + 2); ++rx) {
     for (int ry = std::max(0, c - 2); ry <= std::min(g_sz - 1, c + 2); ++ry) {
       const size_t r_idx = static_cast<size_t>(rx * g_sz + ry);
-      if (std::isfinite(z_map_[r_idx]) && std::abs(z_map_[r_idx] - z_support_) <= 0.28f) {
+      if (std::isfinite(z_map_[r_idx]) && blocked_cell[r_idx] == 0 &&
+          std::abs(z_map_[r_idx] - z_support_) <= 0.28f) {
         visited[r_idx] = 1;
         q.emplace(rx, ry);
       }
     }
   }
 
-  constexpr std::array<std::pair<int, int>, 4> kDirs = {{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
   while (!q.empty()) {
     const auto [cx, cy] = q.front();
     q.pop();
@@ -195,7 +237,8 @@ void RollingElevationMap::classify_traversability() {
       }
       const size_t n_idx = static_cast<size_t>(nx * g_sz + ny);
       if (std::isfinite(z_map_[n_idx])) {
-        if (!visited[n_idx] && std::abs(z_map_[n_idx] - zc) <= 0.24f) {
+        if (!visited[n_idx] && blocked_cell[n_idx] == 0 &&
+            std::abs(z_map_[n_idx] - zc) <= 0.24f) {
           visited[n_idx] = 1;
           q.emplace(nx, ny);
         }
@@ -205,7 +248,7 @@ void RollingElevationMap::classify_traversability() {
         const int ny2 = cy + 2 * dy;
         if (nx2 >= 0 && nx2 < g_sz && ny2 >= 0 && ny2 < g_sz) {
           const size_t n2_idx = static_cast<size_t>(nx2 * g_sz + ny2);
-          if (std::isfinite(z_map_[n2_idx]) && !visited[n2_idx] &&
+          if (std::isfinite(z_map_[n2_idx]) && !visited[n2_idx] && blocked_cell[n2_idx] == 0 &&
               std::abs(z_map_[n2_idx] - zc) <= 0.26f) {
             visited[n2_idx] = 1;
             q.emplace(nx2, ny2);
@@ -215,7 +258,7 @@ void RollingElevationMap::classify_traversability() {
     }
   }
 
-  // 2. Assign Flat / Stair / Obstacle classes
+  // 3. Assign Flat / Stair / Obstacle classes
   //    Visited climbable cells are NEVER overridden as Obstacle.
   for (int gx = 0; gx < g_sz; ++gx) {
     for (int gy = 0; gy < g_sz; ++gy) {
@@ -243,7 +286,7 @@ void RollingElevationMap::classify_traversability() {
           }
         }
         cls_map_[idx] = (max_step > 0.055f) ? CellClass::Stair : CellClass::Flat;
-      } else if (zv > z_support_ + 0.25f) {
+      } else if (vertical_wall_[idx] != 0 || zv > z_support_ + 0.25f) {
         cls_map_[idx] = CellClass::Obstacle;
       } else {
         cls_map_[idx] = CellClass::Flat;
@@ -320,6 +363,60 @@ std::vector<float> RollingElevationMap::extract_heightscan(float robot_x,
   }
 
   return scan;
+}
+
+std::vector<float> RollingElevationMap::extract_ego_grid(float robot_x,
+                                                         float robot_y,
+                                                         float robot_z,
+                                                         float robot_yaw,
+                                                         const EgoGridConfig& cfg) const {
+  const int sz = cfg.size;
+  const size_t plane = static_cast<size_t>(sz * sz);
+  std::vector<float> grid(3u * plane, 0.0f);
+  // Default Ch2 to Unknown (0.5)
+  for (size_t i = 0; i < plane; ++i) {
+    grid[2u * plane + i] = 0.5f;
+  }
+
+  const float half_f = 0.5f * static_cast<float>(sz - 1);
+  const float cy = std::cos(robot_yaw);
+  const float sy = std::sin(robot_yaw);
+  const float z_ref = initialized_ ? z_support_ : (robot_z - 0.53f);
+  const float inv_z_scale = 1.0f / std::max(cfg.z_scale, 1.0e-4f);
+
+  // Row-major indexing="ij": ix outer (-2.40 rear -> +2.40 front), iy inner (-2.40 right -> +2.40 left)
+  for (int ix = 0; ix < sz; ++ix) {
+    const float lx = (static_cast<float>(ix) - half_f) * cfg.resolution;
+    for (int iy = 0; iy < sz; ++iy) {
+      const float ly = (static_cast<float>(iy) - half_f) * cfg.resolution;
+      const float wx = robot_x + cy * lx - sy * ly;
+      const float wy = robot_y + sy * lx + cy * ly;
+
+      const size_t idx = static_cast<size_t>(ix * sz + iy);
+      if (!initialized_) {
+        continue;
+      }
+
+      const int gx = static_cast<int>(std::floor(wx / res_)) - origin_ix_ + half_;
+      const int gy = static_cast<int>(std::floor(wy / res_)) - origin_iy_ + half_;
+      if (gx < 0 || gx >= grid_size_ || gy < 0 || gy >= grid_size_) {
+        continue;
+      }
+
+      const size_t map_idx = static_cast<size_t>(gx * grid_size_ + gy);
+      const float zv = z_map_[map_idx];
+      const CellClass cls = cls_map_[map_idx];
+      if (!std::isfinite(zv) || cls == CellClass::Unknown) {
+        continue;
+      }
+
+      grid[0u * plane + idx] = std::clamp((zv - z_ref) * inv_z_scale, -1.0f, 1.0f);
+      grid[1u * plane + idx] = (cls == CellClass::Stair) ? 1.0f : 0.0f;
+      grid[2u * plane + idx] = (cls == CellClass::Obstacle) ? 1.0f : 0.0f;
+    }
+  }
+
+  return grid;
 }
 
 float RollingElevationMap::z_at(int gx, int gy) const {

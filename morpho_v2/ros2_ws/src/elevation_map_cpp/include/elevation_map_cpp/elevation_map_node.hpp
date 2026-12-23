@@ -28,9 +28,11 @@ class ElevationMapNode : public rclcpp::Node {
 
   RollingElevationMap map_;
   ScanConfig scan_cfg_;
+  EgoGridConfig ego_cfg_;
 
   std::string odom_frame_ = "odom";
   bool has_odom_ = false;
+  int heightscan_tick_ = 0;
   float robot_x_ = 0.0f;
   float robot_y_ = 0.0f;
   float robot_z_ = 0.56f;
@@ -45,6 +47,7 @@ class ElevationMapNode : public rclcpp::Node {
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
 
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr heightscan_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr ego_grid_pub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr trav_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr grid_cloud_pub_;
 

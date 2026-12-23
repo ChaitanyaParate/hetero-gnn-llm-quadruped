@@ -6,6 +6,7 @@
 #include "elevation_map_cpp/rolling_elevation_map.hpp"
 
 using elevation_map::CellClass;
+using elevation_map::EgoGridConfig;
 using elevation_map::RollingElevationMap;
 using elevation_map::ScanConfig;
 
@@ -142,4 +143,57 @@ TEST(RollingElevationMapTest, EightStepStaircaseNeverMarkedObstacle) {
   EXPECT_EQ(false_obs_on_stairs, 0);
   EXPECT_GT(stair_cells, 0);
   EXPECT_GT(wall_obs, 0);
+}
+
+TEST(RollingElevationMapTest, EgoGridYawAlignedChannelsMatchHlcContract) {
+  RollingElevationMap map(47, 0.15f, 3);
+  std::vector<Eigen::Vector3f> pts;
+
+  // Flat floor everywhere in [-2.6, +2.6], stair ahead (+X in [0.90, 1.50]), wall on left (+Y >= 1.50)
+  for (float x = -2.6f; x <= 2.6f; x += 0.05f) {
+    for (float y = -2.6f; y <= 2.6f; y += 0.05f) {
+      float z = 0.0f;
+      if (y >= 1.50f && std::abs(x) <= 1.2f) {
+        z = 1.10f;  // Tall wall on world +Y
+      } else if (x >= 0.90f && x < 1.20f && std::abs(y) < 0.7f) {
+        z = 0.14f;  // Step 1 on world +X
+      } else if (x >= 1.20f && x < 1.50f && std::abs(y) < 0.7f) {
+        z = 0.28f;  // Step 2 on world +X
+      }
+      pts.emplace_back(x, y, z);
+    }
+  }
+
+  map.update_points(pts, 0.0f, 0.0f, 0.56f);
+
+  const EgoGridConfig cfg;
+  const int sz = cfg.size;
+  const size_t plane = static_cast<size_t>(sz * sz);
+
+  auto at = [sz, plane](const std::vector<float>& g, int c, int ix, int iy) {
+    return g[static_cast<size_t>(c) * plane + static_cast<size_t>(ix * sz + iy)];
+  };
+
+  // Yaw = 0: stair is ahead (ix=23 -> +1.05 m, iy=16 -> 0 m), wall is left (ix=16, iy=27 -> +1.65 m)
+  const std::vector<float> g0 = map.extract_ego_grid(0.0f, 0.0f, 0.56f, 0.0f, cfg);
+  ASSERT_EQ(g0.size(), 3u * plane);
+  EXPECT_NEAR(at(g0, 0, 16, 16), 0.0f, 1e-2f);
+  EXPECT_FLOAT_EQ(at(g0, 1, 16, 16), 0.0f);
+  EXPECT_FLOAT_EQ(at(g0, 2, 16, 16), 0.0f);
+
+  EXPECT_GT(at(g0, 0, 23, 16), 0.05f);   // Stair riser elevation > 0
+  EXPECT_FLOAT_EQ(at(g0, 1, 23, 16), 1.0f);  // Stair mask = 1
+  EXPECT_FLOAT_EQ(at(g0, 2, 23, 16), 0.0f);  // NOT an obstacle
+
+  EXPECT_FLOAT_EQ(at(g0, 2, 16, 27), 1.0f);  // Wall on left = Obstacle
+
+  // Yaw = +pi/2: robot faces world +Y, so wall is now AHEAD (ix=27, iy=16) and stair is RIGHT (ix=16, iy=9)
+  const float half_pi = 1.5707963f;
+  const std::vector<float> g90 = map.extract_ego_grid(0.0f, 0.0f, 0.56f, half_pi, cfg);
+  EXPECT_FLOAT_EQ(at(g90, 2, 27, 16), 1.0f);  // Wall rotated to front
+  EXPECT_FLOAT_EQ(at(g90, 1, 16, 9), 1.0f);   // Stair rotated to right
+
+  // Unobserved corner beyond +2.6 m (e.g., (2.4, 2.4) if outside filled region -> Ch2=0.5)
+  const std::vector<float> g_far = map.extract_ego_grid(3.0f, 3.0f, 0.56f, 0.0f, cfg);
+  EXPECT_FLOAT_EQ(at(g_far, 2, 32, 32), 0.5f);
 }
