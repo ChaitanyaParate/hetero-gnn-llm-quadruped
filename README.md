@@ -1,8 +1,8 @@
 # Relational Bias for Morphological Generalization (`morpho_v2`)
 
-> **Morphology-agnostic Pure-RL locomotion, stair-trip recovery reflexes, 6-package pure C++17 ROS 2 Jazzy stack (`0 MB` GPU VRAM for control & perception), 50 Hz RGB/Color+Shape/YOLOv8 vision, and centimeter-accurate 3D LiDAR-camera fusion on ANYmal-C (`J=12`) with verified zero-shot inference parity on an `18-DOF` Hexapod (`J=18`).**
+> **Morphology-agnostic Pure-RL locomotion, stair-trip recovery reflexes, Goal-Free FiLM Neural High-Level Controller (`0.061 ms/step`), 7-package pure C++17 ROS 2 Jazzy stack (`0 MB` GPU VRAM for control & perception), 50 Hz RGB/Color+Shape/YOLOv8 vision, and centimeter-accurate 3D LiDAR-camera fusion on ANYmal-C (`J=12`) with verified zero-shot inference parity on an `18-DOF` Hexapod (`J=18`).**
 
-Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physics steps/sec** in **MuJoCo MJX + JAX/Flax**, exported as a pure **`onnx.helper` Opset 17** dynamic graph (`291.9 KB`, **`0.101 ms/step` / `9,916 Hz`** on CPU), and deployed inside a live ROS 2 Jazzy C++17 simulation & perception stack with interactive hold-to-drive teleop and a live mid-stair trip-perturbation hotkey.
+Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physics steps/sec** in **MuJoCo MJX + JAX/Flax**, exported as pure **`onnx.helper` Opset 17** graphs (`policy.onnx` `291.9 KB` @ **`0.101 ms/step`** + `high_level_hlc.onnx` `1.15 MB` @ **`0.061 ms/step`** on CPU), and deployed inside a live ROS 2 Jazzy C++17 simulation, autonomous exploration, & perception stack with interactive hold-to-drive teleop and a live mid-stair trip-perturbation hotkey.
 
 ---
 
@@ -17,8 +17,8 @@ Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physi
   - [2. Pure-RL Asymmetric MJX Env & Stair-Trip Recovery (`env_anymal.py`)](#2-pure-rl-asymmetric-mjx-env--stair-trip-recovery-env_anymalpy)
   - [3. 9-Tile Stair Mastery Quilt & Two-Story Apartment (`terrain_arena.py`)](#3-9-tile-stair-mastery-quilt--two-story-apartment-terrain_arenapy)
   - [4. Asymmetric PPO, TensorBoard & Dynamic ONNX Export (`ppo.py`, `export_onnx.py`)](#4-asymmetric-ppo-tensorboard--dynamic-onnx-export-ppopy-export_onnxpy)
-  - [5. Pure C++17 ROS 2 Jazzy Stack (6 Packages)](#5-pure-c17-ros-2-jazzy-stack-6-packages)
-  - [6. Planned: Goal-Free FiLM Neural HLC & Ollama LLM Control](#6-planned-goal-free-film-neural-hlc--ollama-llm-control)
+  - [5. Pure C++17 ROS 2 Jazzy Stack (7 Packages)](#5-pure-c17-ros-2-jazzy-stack-7-packages)
+  - [6. Goal-Free FiLM Neural HLC & Upcoming Ollama LLM Control](#6-goal-free-film-neural-hlc-complete--upcoming-ollama-llm-control)
 - [Observation, Action & Reward Specification](#observation-action--reward-specification)
 - [Key Engineering Lessons Resolved](#key-engineering-lessons-resolved)
 - [Project Roadmap & Status](#project-roadmap--status)
@@ -43,10 +43,12 @@ Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physi
 | **Flax ↔ ONNX Parity (ANYmal-C, `J=12`)** | **`1.49e-06`** max absolute difference (`< 1e-5`) |
 | **Zero-Shot Morphology Parity (Hexapod, `J=18`)** | **`1.61e-06`** max absolute difference (`< 1e-5`, same weights, zero re-export) |
 | **Mid-Stair Trip Recovery (`demo_apartment.xml`, open-loop `wz=0`)** | **`6/6` (100% survival & 2nd-floor climb)** — clean climbs (`vx=0.60, 0.80`) + `0.15 s` leg-snags & pitch/roll kicks on `LF`, `RF`, `LH`, `RH` (max tilt `28.9°–39.5°`) |
-| **Rolling Elevation Map (`elevation_map_cpp`)** | **`0` false stair obstacles** on main 8-step stairs (`3×3` median downsampling + gap-tolerant BFS) |
+| **Rolling Elevation Map (`elevation_map_cpp`)** | `47×47` rolling grid, **`25 Hz` `[3,33,33]` `/elevation_map/ego_grid`**, **`0` false stair obstacles**, vertical-wall preservation & cliff-rim BFS guard (`5/5` GoogleTests) |
+| **Stage 1 HLC Surrogate Throughput** (`4,096` envs, 64-map bank) | **`49,147` HLC SPS** (`10.67 min` for `29.9M` steps; `0.00–0.02 coll/1k`, **`98.9%`** affordance acc) |
+| **Neural HLC ONNX (`high_level_hlc.onnx`)** | `1,181.1 KB` (`1.15 MB`), Opset 17, **`0.061 ms/step` (`16,397 Hz`, `0 MB` VRAM)**; 10-step GRU parity **`5.07e-07` (`cmd_vel`) / `1.16e-06` (`affordances`) / `1.45e-06` (`h_out`)** |
 | **50 Hz Onboard Vision (`vision_yolo_cpp`)** | **`50 Hz`** RGB camera + `~2 ms` OpenCV HSV color/shape segmentation + non-blocking async CPU YOLOv8n (`0 MB` VRAM) |
 | **3D LiDAR-Camera Fusion (`lidar_cam_fusion_cpp`)** | Centimeter-accurate range lock (`12.44 m` live fused `pos_odom.x` vs. `12.44 m` XML front face of `obj_backpack` at `3.15 m` distance) |
-| **Pure C++17 GoogleTest Suites** | `morpho_graph_cpp` (`4/4`), `elevation_map_cpp`, `rl_policy_cpp`, `vision_yolo_cpp` (`5/5`), `lidar_cam_fusion_cpp` (`3/3`) |
+| **Pure C++17 GoogleTest Suites (7 Packages)** | `morpho_graph_cpp` (`4/4`), `elevation_map_cpp` (`5/5`), `rl_policy_cpp`, `vision_yolo_cpp` (`5/5`), `lidar_cam_fusion_cpp` (`3/3`), `hlc_policy_cpp` (`4/4`) |
 
 ### Mid-Stair Trip-Recovery Benchmark (`stair_recovery_gnn` ONNX, Open-Loop `wz = 0`)
 
@@ -60,6 +62,19 @@ Each trip injects the same disturbance as the live viewer **`P`** hotkey (`0.15 
 | **Trip `RF`** (`t = 3.0 s`) | **Saved & 2nd floor in `8.8 s`** | `36.0°` | `(7.68, 1.69 m)` |
 | **Trip `LH`** (`t = 3.5 s`) | **Saved & 2nd floor in `9.5 s`** | `39.5°` | `(7.16, 1.66 m)` |
 | **Trip `RH`** (`t = 2.8 s`) | **Saved & 2nd floor in `8.7 s`** | `31.4°` | `(7.57, 1.65 m)` |
+
+### Stage 2 Closed-Loop Real-MJX HLC 5-Mode Benchmark (`64` Robots × `8 s` Over Frozen `stair_recovery_gnn`)
+
+Evaluated across `demo_apartment.xml` with real 12-DOF ANYmal-C MuJoCo physics (`high_level_hlc.onnx`, `env_steps = 614,400`, zero goal coordinates):
+
+| Intent Mode | Mean `vx` | Mean `vy` | Mean `vw` | `\|vw\|` Clear vs Blocked | `coll/1k` | `fell/1k` | `aff_acc` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`STOP`** | `-0.030` | `+0.036` | `+0.019` | `0.110` / `0.182` | `0.39` | **`0.20`** | **97.7%** |
+| **`MOVE_DIR (+X)`** | **`+0.640`** | `-0.054` | `-0.123` | **`0.281` / `0.707`** | `0.78` | `1.95` | **97.3%** |
+| **`MOVE_DIR (+Y)`** | `+0.281` | **`+0.271`** | `-0.430` | `0.469` / `0.760` | **`0.20`** | `1.37` | **96.6%** |
+| **`TURN (+0.85)`** | **`-0.002`** | `-0.065` | **`+0.709`** | `0.761` / `0.552` | `0.59` | `0.78` | **97.4%** |
+| **`CLIMB_STAIRS`** | **`+0.566`** | `-0.049` | `-0.267` | `0.422` / `0.770` (`47.6%` on stairs) | `0.78` | `2.15` | **97.3%** |
+| **`EXPLORE`** | **`+0.614`** | `+0.042` | `-0.106` | **`0.308` / `0.763`** | **`0.00`** | `2.73` | **98.2%** |
 
 ---
 
@@ -112,25 +127,29 @@ Each trip injects the same disturbance as the live viewer **`P`** hotkey (`0.15 
 - [tb_logger.py](./morpho_v2/rl/tb_logger.py): Logs per-component rewards, base pose/Euler/gravity, velocity tracking errors, per-joint & role-grouped stats, per-leg air-time/clearance/slip/stumble rate, and PPO/termination diagnostics.
 - [export_onnx.py](./morpho_v2/scripts/export_onnx.py): Pure `onnx.helper` **Opset 17** exporter (zero PyTorch dependency) producing `morpho_v2/exported/policy.onnx` (`291.9 KB`) with dynamic `J` and `N` axes (`h_base [21]`, `h_terrain [63]`, `h_joints ["J", 30]`, `adj_mask ["N", "N"]`, `edge_attr ["N", "N", 6]` → `action_mean ["J"]`), verifying `< 1e-5` parity on both ANYmal-C (`1.49e-06`) and Hexapod (`1.61e-06`).
 
-### 5. Pure C++17 ROS 2 Jazzy Stack (6 Packages)
+### 5. Pure C++17 ROS 2 Jazzy Stack (7 Packages)
 
-All packages compile cleanly under C++17 with `-Wall -Wextra -Wpedantic`, and the entire control + perception stack runs on **CPU (`0 MB` GPU VRAM)** for `rl_policy_cpp`, `vision_yolo_cpp`, and `lidar_cam_fusion_cpp`:
+All packages compile cleanly under C++17 with `-Wall -Wextra -Wpedantic`, and the entire control + perception stack runs on **CPU (`0 MB` GPU VRAM)** for `rl_policy_cpp`, `hlc_policy_cpp`, `vision_yolo_cpp`, and `lidar_cam_fusion_cpp`:
 
 | Package | Role & Key Engineering Details | Primary Topics / Rates |
 | :--- | :--- | :--- |
 | [`morpho_graph_cpp`](./morpho_v2/ros2_ws/src/morpho_graph_cpp/) | Pure C++17 + `tinyxml2` + `Eigen3` MJCF kinematic graph builder (`<include>`/`<default>` resolution) + zero-allocation `ActorInputBuffers` (`4/4` GoogleTests) | Library (`policy_meta.json` parity `< 1e-5`) |
 | [`mujoco_sim_cpp`](./morpho_v2/ros2_ws/src/mujoco_sim_cpp/) | Native `libmujoco 4.1.0` simulator (`500 Hz` physics + `100 ms` watchdog, `200 Hz` state/TF, `24×180 @ 15 Hz` `mj_multiRay` LiDAR with `geomgroup={1,0,0,0,0,0}`, **`50 Hz` offscreen OpenGL `head_cam`** with `glfwSwapInterval(0)`, interactive 30/50 Hz GLFW viewer with **hold-to-drive multi-key teleop HUD** & **`P` live stair-trip test**) | `/joint_states`, `/odom`, `/imu` (`200 Hz`), `/lidar/points` (`15 Hz`), `/camera/image_raw`, `/camera/camera_info` (`50 Hz`), TF `odom→base`, `base→lidar_link`, `base→head_cam_optical` |
-| [`elevation_map_cpp`](./morpho_v2/ros2_ws/src/elevation_map_cpp/) | Dual-resolution rolling elevation map (`105×105 @ 0.05 m` fine + `35×35 @ 0.15 m` coarse), **`3×3` median downsampling**, **gap-tolerant 4-connected BFS** that never overrides visited climbable stairs to `Obstacle` (`0` false stair obstacles), timestamp-synced TF2 lookup | `/elevation_map/heightscan` (`50 Hz`, `63` floats), `/elevation_map/traversability`, `/elevation_map/grid_cloud` |
+| [`elevation_map_cpp`](./morpho_v2/ros2_ws/src/elevation_map_cpp/) | Dual-resolution rolling elevation map (`141×141 @ 0.05 m` fine + **`47×47 @ 0.15 m` coarse**), **`3×3` median downsampling** with vertical-wall face preservation (`> 30 cm` jump), **cliff-rim BFS guard** (`> 35 cm` drop) & 1-cell `NaN` bridge (`0` false stair obstacles), yaw-aligned **`[3,33,33]` `/elevation_map/ego_grid` @ `25 Hz`** (`5/5` GoogleTests) | `/elevation_map/heightscan` (`50 Hz`), `/elevation_map/ego_grid` (`25 Hz`), `/elevation_map/traversability`, `/elevation_map/grid_cloud` |
 | [`rl_policy_cpp`](./morpho_v2/ros2_ws/src/rl_policy_cpp/) | CPU ONNX Runtime (`ros-jazzy-onnxruntime-vendor` `1.24.3`, **`0.101 ms/step`**, `0 MB` VRAM) executing `policy.onnx` at `50 Hz` with `action_scale=0.5`, `action_clip=2.5`, EMA `alpha=0.6`; includes unified `teleop_stairs.launch.py` & `teleop_stairs.rviz` | `/joint_targets` (`50 Hz`) |
+| [`hlc_policy_cpp`](./morpho_v2/ros2_ws/src/hlc_policy_cpp/) | CPU ONNX Runtime (**`0.061 ms/step`**, `0 MB` VRAM) executing `high_level_hlc.onnx` at `10 Hz` with persistent `GRU-128` state, **two-pass stair-immune `36`-ray polar ring**, zero-dep JSON `/hlc/intent` parser, LLM-ready `/hlc/affordances`, and **3-layer Kinodynamic Safety Filter** (stair-tread governor + front-cone collision shield + `10 Hz` slew-rate limiter; `4/4` GoogleTests) | `/cmd_vel` (`10 Hz`), `/hlc/affordances` (`10 Hz`), `/hlc/debug_markers` (RViz2 polar ring & velocity arrow) |
 | [`vision_yolo_cpp`](./morpho_v2/ros2_ws/src/vision_yolo_cpp/) | Inline **`50 Hz` OpenCV HSV Color + Shape Segmenter** (`~2 ms/frame`, enclosing-circle fill + hull solidity + tight polygon vertex count to separate cubes/boxes from spheres!) + non-blocking **async CPU YOLOv8n worker thread** (`yolov8n.onnx`, zero `ultralytics`/`torch`/`cv_bridge`, `5/5` GoogleTests) | `/detections_2d` (`vision_msgs/Detection2DArray`), `/camera/segmented`, `/camera/yolo_debug` (`50 Hz`) |
 | [`lidar_cam_fusion_cpp`](./morpho_v2/ros2_ws/src/lidar_cam_fusion_cpp/) | Projects 3D `/lidar/points` into `/detections_2d` boxes via exact TF2 extrinsics + pinhole `K`, uses **`15%` core shrink + `30th`-percentile foreground depth clustering (`±0.35 m` band)** to reject walls behind thin objects, and computes component-wise median 3D pose, horizontal `dist_m`, and `bearing_deg` (`3/3` GoogleTests) | `/detections_3d` (`Detection3DArray`), `/scene_objects` (compact LLM-ready JSON), `/scene_objects/markers` (RViz2 3D cubes + distance labels) |
 
-### 6. Planned: Goal-Free FiLM Neural HLC & Ollama LLM Control
+### 6. Goal-Free FiLM Neural HLC (Complete) & Upcoming Ollama LLM Control
 
 Full architecture is documented in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md):
 
-- **`hlc_policy_cpp` (`10 Hz` CPU ONNX, `~0.25 ms`, `0 MB` VRAM):** Goal-free Dual-Stream Spatial CNN (`3×33×33` ego elevation grid) + Circular 1D-Conv (`36`-ray polar LiDAR ring) + `6-D` proprio MLP + **FiLM Intent Modulation** (`9-D`: `STOP`, `MOVE_DIR`, `TURN`, `CLIMB_STAIRS`, `EXPLORE`, `dx`, `dy`, `turn`, `speed`) + `GRU(128)` outputting safe, obstacle-avoiding **`/cmd_vel` `(vx, vy, vw)`** and an **8-D `/hlc/affordances`** summary (`clear F/L/R/B`, `stair F/L/R`, `blocked`).
-- **`llm_planner_node` (`0.5–2 Hz`, Ollama `qwen2.5:3b`):** Reads `/hlc/affordances` + `/scene_objects` JSON and emits simple JSON intents to `/hlc/intent` with zero coordinate math.
+- **Completed 2-Stage HLC Pipeline (`hlc_env.py` → `hlc_mjx_env.py` → `export_hlc_onnx.py` → `hlc_policy_cpp`):**
+  - **Stage 1 (`train_hlc_stage1.py`):** Fast 2.5D JAX surrogate (`4,096` envs, `64`-map bank, `49,147` SPS) training the Dual-Stream Spatial CNN (`3×33×33`) + circular wrap-padded 1D-Conv (`36`-ray polar LiDAR) + `6-D` proprio + **FiLM (`9-D` intent)** + explicit `GRU(128)` with auxiliary BCE on the `8-D` affordance head, followed by a `10M`-step clear-space straightness polish.
+  - **Stage 2 (`train_hlc_stage2.py`):** Closed-loop fine-tuning in real 12-DOF ANYmal-C MuJoCo MJX (`demo_apartment.xml`) directly on top of the frozen `stair_recovery_gnn` HeteroGNN (`5 × 50 Hz` LLC substeps per `10 Hz` HLC tick, tracking real crashes/falls).
+  - **Deployment (`hlc_policy_cpp`):** Exports `high_level_hlc.onnx` (`1.15 MB`, `0.061 ms/step`, `0 MB` VRAM) and wraps outputs in a deterministic **3-layer Kinodynamic Safety Filter** (stair-tread stability governor clamping `|vy| ≤ 0.15`, `|vw| ≤ 0.55` + yaw-coupled `vx`, front-cone collision shield `0.80→0.45 m`, and `10 Hz` slew-rate limiter).
+- **Final Step — `llm_planner_node` (`0.5–2 Hz`, Ollama `qwen2.5:3b`):** Reads `/hlc/affordances` + `/scene_objects` JSON and emits simple JSON intents (`STOP`, `MOVE_DIR`, `TURN`, `CLIMB_STAIRS`, `EXPLORE`) to `/hlc/intent` with zero coordinate math.
 
 ---
 
@@ -171,6 +190,7 @@ Full architecture is documented in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLA
 6. **Background Walls Behind Thin Objects**: Taking raw box medians in `lidar_cam_fusion_cpp` latched onto distant walls behind pillars/cones. Shrinking the box core `15%` and clustering within `±0.35 m` of the `30th`-percentile foreground depth locked range directly onto the object surface.
 7. **Goal-Free HLC Open-Space Curving Loophole (`|vw| ≈ 0.6 rad/s` in Clear Space)**: Stage 1 headless diagnostics (`256` envs × `15 s` on `demo_apartment.xml`) achieved `0.00–0.10 coll/1k` and `97.8%–98.6%` affordance accuracy, but revealed that `MOVE_DIR`, `CLIMB_STAIRS`, and `EXPLORE` curved at `vw ≈ -0.55 rad/s` even in unobstructed space to stay clear of far walls (no open-space yaw penalty), alongside minor `0.12 m/s` creep in `STOP`. Extracting a shared `compute_hlc_mode_reward()` helper (used identically by Stage 1 and Stage 2) added clear-space `vw²` and orthogonal-drift penalties (`MOVE_DIR`, `CLIMB_STAIRS` on stairs/aligned, `EXPLORE` in clear hallways) while keeping blocked-detour freedom untouched, plus a tighter `0.02` `STOP` deadband and `-1.5·‖cmd‖²` command penalty.
 8. **Blackwell TF32 vs. Strict FP32 ONNX Parity & Opset 17 Circular Padding**: On RTX 5060 (`sm_120`), JAX defaults to TF32 matmuls, producing `~4e-4` drift over 10 recurrent GRU steps when compared against strict FP32 CPU `onnxruntime`, and ONNX Opset 17 `Pad` lacks `mode="wrap"` for the 36-ray circular LiDAR encoder. Scoping parity checks with `jax.default_matmul_precision("highest")` and implementing wrap-padding via Opset 17 `Slice + Concat` in `export_hlc_onnx.py` verified `2.98e-7` (`cmd_vel`), `7.15e-7` (`affordances`), and `1.22e-6` (`h_out`) max error at `0.070 ms/step` (`14,221 Hz`, `0 MB` VRAM).
+9. **Guard-Wall BFS Leak, Polar Ring `Flat` Filtering & Stair Kinodynamic Safety Filter**: In `elevation_map_cpp`, Step 7 (`z = 1.12 m`) sat adjacent to a `1.20 m` guard wall (`|dz| = 0.08 m <= 0.24 m`), letting BFS climb onto wall tops while `3×3` median downsampling erased vertical wall faces; in `hlc_policy_cpp`, skipping torso-height LiDAR points on `Flat` (`ch2 < 0.25`) cells hid close obstacles, and violent lateral/yaw spikes (`vy=+0.39, vw=+0.56` and `100 ms` reversals) caused falls on the north stairs. Adding vertical-face preservation (`max - min > 0.30 m`), a downward cliff-rim BFS guard (`> 0.35 m` drop), stair-only polar masking (`3×3` `Ch1 > 0.5`), and a 3-layer Kinodynamic Safety Filter (stair-tread governor + front-cone collision shield + `10 Hz` slew-rate limiter) fixed both wall detection (`5/5` GoogleTests) and stair safety (`4/4` GoogleTests).
 
 ---
 
@@ -184,7 +204,8 @@ Full 20-day roadmap is tracked in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN
 | **Phase 2 (Days 5–8)** | Stair Quilt + Two-Story Apartment, Dynamic Opset 17 ONNX Export, Headless LiDAR/Dijkstra Demo | Complete |
 | **Phase 3 (Days 9–14)** | Pure C++17 ROS 2 Stack (`morpho_graph_cpp`, `mujoco_sim_cpp`, `elevation_map_cpp`, `rl_policy_cpp`), Stair Mastery, **`6/6` Trip Recovery**, Hold-to-Drive Viewer Teleop + `P` Trip Test | Complete |
 | **Phase 4a (Perception)** | `50 Hz` Offscreen `head_cam` RGB, `vision_yolo_cpp` (`50 Hz` Color+Shape + async YOLOv8n), `lidar_cam_fusion_cpp` (3D Fusion + `/scene_objects` JSON + RViz2 Markers) | Complete |
-| **Phase 4b (Control & LLM)** | Goal-Free FiLM Neural High-Level Controller (`hlc_policy_cpp`, `9-D` intent + `8-D` `/hlc/affordances`) & Ollama `qwen2.5:3b` `llm_planner_node` | Next |
+| **Phase 4b-1 (Neural HLC)** | 2-Stage Goal-Free FiLM Neural HLC (`hlc_env.py`, `hlc_mjx_env.py`, `export_hlc_onnx.py`), `25 Hz` `/elevation_map/ego_grid`, `hlc_policy_cpp` (`0.061 ms/step`, `0 MB` VRAM) + 3-layer Kinodynamic Safety Filter | Complete |
+| **Phase 4b-2 (LLM Control)** | `llm_planner_node` (Ollama `qwen2.5:3b` → JSON `/hlc/intent`) & End-to-End Multi-Floor Demo | Next |
 
 ---
 
@@ -219,6 +240,8 @@ Relational_Bias_for_Morphological_Generalization/
     ├── exported/
     │   ├── policy.onnx                     # Dynamic-graph Opset 17 Metric HeteroGNN (291.9 KB)
     │   ├── policy_meta.json                # Action scaling, scan config, nominal pose & graph spec
+    │   ├── high_level_hlc.onnx             # Goal-Free FiLM Neural HLC Opset 17 (1.15 MB)
+    │   ├── high_level_hlc_meta.json        # HLC tensor shapes, bounds, intent & affordance schema
     │   └── yolov8n.onnx                    # Pre-exported YOLOv8n weights for C++ ORT (downloaded)
     ├── rl/
     │   ├── robot_graph.py                  # Metric StaticGraphSpec extractor + synthetic Hexapod (J=18)
@@ -226,23 +249,33 @@ Relational_Bias_for_Morphological_Generalization/
     │   ├── env_anymal.py                   # Pure-RL MJX env (ROSpug cmds, DR, pushes, trip recovery)
     │   ├── terrain_arena.py                # Analytic height queries, 9x7 scan & stratified spawn banks
     │   ├── ppo.py                          # Vectorized Asymmetric PPO trainer & checkpoint manager
+    │   ├── hlc_env.py                      # Stage 1 2.5D JAX surrogate (64 maps, 33x33x3 ego, 36 rays)
+    │   ├── hlc_mjx_env.py                  # Stage 2 closed-loop MJX env over frozen stair_recovery_gnn
+    │   ├── hlc_networks.py                 # Dual-Stream SpatialCNN + wrap 1D-Conv + FiLM + GRU-128
+    │   ├── hlc_ppo.py                      # Pure-JAX Recurrent BPTT PPO + affordance BCE trainer
     │   └── tb_logger.py                    # Multi-group TensorBoard diagnostic logger
     ├── scripts/
     │   ├── build_stair_benchmark_arena.py  # Generates scene_stair_mastery.xml (9-tile quilt)
     │   ├── test_env_anymal.py              # Flat env contract, standing & 2048-env throughput check
     │   ├── test_gnn.py                     # Metric GNN invariance & 12->18 DOF zero-shot shape tests
     │   ├── test_day5_arena.py              # Stair quilt mj_ray parity, warm-start & Hexapod check
+    │   ├── test_hlc_stage1.py              # Stage 1 surrogate throughput, GRU BPTT parity & mini-PPO
+    │   ├── test_hlc_stage2.py              # Stage 2 MJX rollout, PPO & strict FP32 ONNX parity check
     │   ├── train_flat.py                   # Phase 1 flat locomotion training (MLP or Metric HeteroGNN)
     │   ├── train_stairs.py                 # Phase 2/3 training (--stair-mastery, --trip-recovery)
+    │   ├── train_hlc_stage1.py             # Stage 1 HLC training & straightness polish (--reset-std)
+    │   ├── train_hlc_stage2.py             # Stage 2 closed-loop MJX HLC fine-tuning
     │   ├── eval_policy.py                  # Interactive viewer evaluation & push-recovery testing
     │   ├── viz_lidar_arena.py              # Interactive LiDAR ray & 9x7 heightscan visualizer
-    │   ├── export_onnx.py                  # Pure onnx.helper Opset 17 exporter + CPU parity benchmark
+    │   ├── export_onnx.py                  # Pure onnx.helper Opset 17 exporter (LLC HeteroGNN)
+    │   ├── export_hlc_onnx.py              # Pure onnx.helper Opset 17 exporter (HLC FiLM + GRU-128)
     │   └── demo_stairs_avoidance.py        # Standalone Python ONNX + LiDAR + Dijkstra demo
-    └── ros2_ws/src/                        # Pure C++17 ROS 2 Jazzy workspace (6 packages)
+    └── ros2_ws/src/                        # Pure C++17 ROS 2 Jazzy workspace (7 packages)
         ├── morpho_graph_cpp/               # MJCF kinematic graph library + ActorInputBuffers
         ├── mujoco_sim_cpp/                 # 500 Hz MuJoCo sim, 15 Hz LiDAR, 50 Hz RGB cam, teleop HUD
-        ├── elevation_map_cpp/              # Median-downsampled rolling elevation map & stair BFS
+        ├── elevation_map_cpp/              # Median-downsampled rolling map, cliff guard & ego_grid
         ├── rl_policy_cpp/                  # 50 Hz CPU ORT policy + teleop_stairs.launch.py / .rviz
+        ├── hlc_policy_cpp/                 # 10 Hz CPU ORT HLC + stair safety filter + debug markers
         ├── vision_yolo_cpp/                # 50 Hz color+shape segmenter + async CPU YOLOv8n
         └── lidar_cam_fusion_cpp/           # 3D LiDAR->RGB fusion (/detections_3d, /scene_objects)
 ```
@@ -288,6 +321,20 @@ python -m morpho_v2.scripts.export_onnx \
   --checkpoint morpho_v2/checkpoints/stair_recovery_gnn/best.pkl \
   --out-dir morpho_v2/exported
 
+# 6. Phase 4b-1: Train Goal-Free FiLM Neural HLC (Stage 1 -> polish -> Stage 2 MJX -> ONNX)
+python -m morpho_v2.scripts.train_hlc_stage1 --total-steps 30000000
+python -m morpho_v2.scripts.train_hlc_stage1 \
+  --resume morpho_v2/checkpoints/hlc_stage1/best.pkl \
+  --checkpoint-dir morpho_v2/checkpoints/hlc_stage1_polish \
+  --total-steps 10000000 --lr 2e-4 --reset-std -0.7
+python -m morpho_v2.scripts.train_hlc_stage2 \
+  --resume morpho_v2/checkpoints/hlc_stage1_polish/best.pkl \
+  --checkpoint-dir morpho_v2/checkpoints/hlc_stage2 \
+  --total-steps 1500000 --num-envs 512 --lr 1.5e-4
+python -m morpho_v2.scripts.export_hlc_onnx \
+  --checkpoint morpho_v2/checkpoints/hlc_stage2/best.pkl \
+  --out-dir morpho_v2/exported
+
 # Optional: Monitor live TensorBoard scalars
 tensorboard --logdir runs/morpho_v2 --port 6006
 ```
@@ -301,25 +348,33 @@ tensorboard --logdir runs/morpho_v2 --port 6006
 curl -L https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx \
   -o morpho_v2/exported/yolov8n.onnx
 
-# 2. Build & run GoogleTests across all 6 C++17 packages
+# 2. Build & run GoogleTests across all 7 C++17 packages
 deactivate 2>/dev/null || true
 cd morpho_v2/ros2_ws
 source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install
 colcon test --event-handlers console_direct+
 
-# 3. Launch the full stack (single command: MuJoCo viewer + RViz2 + LiDAR + 50 Hz Vision + 3D Fusion)
+# 3a. Launch full stack with manual viewer teleop
 source install/setup.bash
 ros2 launch rl_policy_cpp teleop_stairs.launch.py start_x:=2.2 start_y:=0.0
+
+# 3b. Launch full autonomous stack with Neural HLC (EXPLORE mode)
+ros2 launch rl_policy_cpp teleop_stairs.launch.py \
+  start_x:=-8.0 start_y:=0.0 \
+  use_hlc:=true hlc_mode:=EXPLORE enable_viewer_teleop:=false
 ```
 
-Useful launch toggles: `use_viewer:=false`, `enable_viewer_teleop:=false`, `enable_camera:=false`, `camera_rate_hz:=50.0`, `use_yolo:=false`, `use_fusion:=false`, `use_rviz:=false`.
+Useful launch toggles: `use_viewer:=false`, `enable_viewer_teleop:=false`, `enable_camera:=false`, `camera_rate_hz:=50.0`, `use_yolo:=false`, `use_fusion:=false`, `use_hlc:=true`, `hlc_mode:=STOP|MOVE_DIR|TURN|CLIMB_STAIRS|EXPLORE`, `use_rviz:=false`.
 
-Inspect live topics in a second terminal:
+Inspect live topics & send LLM-style intents in a second terminal:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 ros2 topic echo /scene_objects --full-length
+ros2 topic echo /hlc/affordances --full-length
+ros2 topic pub --once /hlc/intent std_msgs/msg/String '{data: "{\"mode\":\"MOVE_DIR\",\"dx\":1.0,\"dy\":0.0,\"speed\":0.85}"}'
+ros2 topic pub --once /hlc/intent std_msgs/msg/String '{data: "CLIMB_STAIRS"}'
 ros2 topic hz /camera/image_raw /camera/segmented /camera/yolo_debug
 ```
 
