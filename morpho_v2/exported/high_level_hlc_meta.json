@@ -1,0 +1,68 @@
+{
+  "checkpoint": "morpho_v2/checkpoints/hlc_stage2/best.pkl",
+  "env_steps": 614400,
+  "hlc_dt": 0.1,
+  "ego_grid_shape": [
+    1,
+    3,
+    33,
+    33
+  ],
+  "ego_grid_res": 0.15,
+  "ego_grid_channels": [
+    "rel_z_div_1p5",
+    "stair_mask",
+    "obs_1_unk_0p5_free_0"
+  ],
+  "polar_rays_shape": [
+    1,
+    1,
+    36
+  ],
+  "polar_max_range": 6.0,
+  "proprio_order": [
+    "vx",
+    "vy",
+    "vw",
+    "prev_cmd_vx",
+    "prev_cmd_vy",
+    "prev_cmd_vw"
+  ],
+  "intent_order": [
+    "STOP",
+    "MOVE_DIR",
+    "TURN",
+    "CLIMB_STAIRS",
+    "EXPLORE",
+    "des_dx",
+    "des_dy",
+    "des_turn",
+    "speed_scale"
+  ],
+  "affordance_order": [
+    "clear_F",
+    "clear_L",
+    "clear_R",
+    "clear_B",
+    "stair_F",
+    "stair_L",
+    "stair_R",
+    "blocked"
+  ],
+  "cmd_vel_bounds": {
+    "vx": [
+      -0.45,
+      0.85
+    ],
+    "vy": [
+      -0.4,
+      0.4
+    ],
+    "vw": [
+      -0.9,
+      0.9
+    ]
+  },
+  "hidden_dim": 128,
+  "cpu_ort_latency_ms": 0.060986766000041825
+}
