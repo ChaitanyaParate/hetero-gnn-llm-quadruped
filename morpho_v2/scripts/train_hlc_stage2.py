@@ -25,12 +25,14 @@ def main() -> None:
     parser.add_argument("--checkpoint-dir", type=str, default="morpho_v2/checkpoints/hlc_stage2")
     parser.add_argument("--total-steps", type=int, default=800_000, help="HLC steps (x5 = 50 Hz MJX steps)")
     parser.add_argument("--num-envs", type=int, default=512)
+    parser.add_argument("--episode-length", type=int, default=600, help="HLC steps per episode @ 10 Hz (600 = 60 s)")
     parser.add_argument("--rollout-steps", type=int, default=16)
     parser.add_argument("--num-minibatches", type=int, default=8)
     parser.add_argument("--long-stair-spawn-prob", type=float, default=0.15)
     parser.add_argument("--stair-spawn-prob", type=float, default=0.15)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--lr-end", type=float, default=2.0e-5)
+    parser.add_argument("--ent-coef", type=float, default=0.0015)
     parser.add_argument("--reset-std", type=float, default=None, help="Optional reset value for action_log_std")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tb-dir", type=str, default=None)
@@ -54,6 +56,7 @@ def main() -> None:
         HlcMjxEnvConfig(
             demo_xml=args.xml,
             llc_checkpoint=args.llc_checkpoint,
+            episode_length=args.episode_length,
             long_stair_spawn_prob=args.long_stair_spawn_prob,
             stair_spawn_prob=args.stair_spawn_prob,
         )
@@ -66,6 +69,7 @@ def main() -> None:
         num_minibatches=args.num_minibatches,
         lr_init=args.lr,
         lr_end=args.lr_end,
+        ent_coef=args.ent_coef,
         seed=args.seed,
         log_interval=5,
         save_interval=20,

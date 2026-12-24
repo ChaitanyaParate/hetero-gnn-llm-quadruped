@@ -16,6 +16,7 @@ from flax import struct
 from .hlc_env import (
     AFFORDANCE_DIM,
     EGO_GRID_SIZE,
+    HLC_DT,
     INTENT_DIM,
     NUM_POLAR_RAYS,
     PRIV_DIM,
@@ -271,9 +272,30 @@ def make_hlc_train_step(env: Any, model: HlcActorCritic, cfg: HlcPPOConfig, opti
 
         logs = {
             "step_rew": jnp.mean(m_s["reward"]),
+            "rew_alive": jnp.mean(m_s["rew_alive"]),
+            "rew_mode": jnp.mean(m_s["rew_mode"]),
+            "rew_narrow": jnp.mean(m_s["rew_narrow"]),
+            "rew_hall_center": jnp.mean(m_s["rew_hall_center"]),
+            "rew_margin": jnp.mean(m_s["rew_margin"]),
+            "rew_smooth": jnp.mean(m_s["rew_smooth"]),
+            "rew_sign_flip": jnp.mean(m_s["rew_sign_flip"]),
+            "rew_term": jnp.mean(m_s["rew_term"]),
+            "mode_stop_rew": jnp.sum(m_s["mode_stop_val"]) / jnp.maximum(jnp.sum(m_s["mode_stop_mask"]), 1.0),
+            "mode_move_rew": jnp.sum(m_s["mode_move_val"]) / jnp.maximum(jnp.sum(m_s["mode_move_mask"]), 1.0),
+            "mode_turn_rew": jnp.sum(m_s["mode_turn_val"]) / jnp.maximum(jnp.sum(m_s["mode_turn_mask"]), 1.0),
+            "mode_climb_rew": jnp.sum(m_s["mode_climb_val"]) / jnp.maximum(jnp.sum(m_s["mode_climb_mask"]), 1.0),
+            "mode_explore_rew": jnp.sum(m_s["mode_explore_val"]) / jnp.maximum(jnp.sum(m_s["mode_explore_mask"]), 1.0),
             "coll_per_1k": jnp.mean(m_s["collided"]) * 1000.0,
+            "term_per_1k": jnp.mean(m_s["terminated"]) * 1000.0,
+            "done_count": jnp.sum(m_s["done"]),
+            "mean_ep_len": jnp.sum(m_s["ep_len_done"]) / jnp.maximum(jnp.sum(m_s["done"]), 1.0),
+            "cmd_vx_mean": jnp.mean(m_s["cmd_vx"]),
+            "cmd_vy_abs": jnp.mean(m_s["cmd_vy_abs"]),
+            "cmd_vw_abs": jnp.mean(m_s["cmd_vw_abs"]),
             "new_cell": jnp.mean(m_s["new_cell"]),
             "obs_dist": jnp.mean(m_s["obs_dist"]),
+            "in_narrow_frac": jnp.mean(m_s["in_narrow"]),
+            "in_hallway_frac": jnp.mean(m_s["in_hallway"]),
             "on_stair": jnp.mean(m_s["on_stair"]),
             "pg_loss": pg_l,
             "v_loss": v_l,
@@ -361,41 +383,98 @@ def train_hlc_ppo(env: Any, model: HlcActorCritic, cfg: HlcPPOConfig) -> HlcTrai
         f"Starting {cfg.stage_name} HLC Recurrent PPO | envs={cfg.num_envs}, T={cfg.rollout_steps} "
         f"({steps_per_update:,}/upd) | total={num_updates * steps_per_update:,} | params={n_params:,}"
     )
-    header = (
-        f"{'upd':>5} | {'steps':>10} | {'SPS':>8} | {'rew':>7} | {'coll/1k':>7} | "
-        f"{'aff_acc':>7} | {'aff_bce':>7} | {'new_c':>6} | {'std':>5} | {'kl':>6} | {'v_loss':>6}"
-    )
-    if has_fell:
-        header += f" | {'fell/1k':>7}"
-    print(header)
-    print("-" * len(header))
+
+    def _fmt_hms(seconds: float) -> str:
+        s = max(0, int(round(seconds)))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+    def _kv(label: str, value: str) -> str:
+        return f"{label:>36}: {value}"
 
     best_score = -1.0e9
     t_start = time.time()
     t_win = t_start
     steps_win = 0
+    upd_win = 0
 
     for u in range(1, num_updates + 1):
         ts, logs = train_step(ts)
         steps_win += steps_per_update
+        upd_win += 1
         env_steps = u * steps_per_update
 
         if u % cfg.log_interval == 0 or u == 1 or u == num_updates:
             logs_host = {k: float(v) for k, v in logs.items()}
             now = time.time()
-            sps = steps_win / max(now - t_win, 1.0e-6)
+            dt_win = max(now - t_win, 1.0e-6)
+            sps = steps_win / dt_win
+            iter_time = dt_win / max(upd_win, 1)
+            elapsed = now - t_start
+            # Exclude JIT warmup on u == 1 when estimating ETA if possible
+            avg_iter = elapsed / u if u == 1 else (elapsed / u)
+            eta = avg_iter * max(num_updates - u, 0)
             t_win = now
             steps_win = 0
-            row = (
-                f"{u:5d} | {env_steps:10,d} | {sps:8,.0f} | {logs_host['step_rew']:7.4f} | "
-                f"{logs_host['coll_per_1k']:7.2f} | {logs_host['aff_acc']:7.3f} | "
-                f"{logs_host['aff_bce']:7.4f} | {logs_host['new_cell']:6.3f} | "
-                f"{logs_host['action_std']:5.3f} | {logs_host['approx_kl']:6.4f} | "
-                f"{logs_host['v_loss']:6.4f}"
+            upd_win = 0
+
+            done_cnt = logs_host["done_count"]
+            ep_len_str = (
+                f"{logs_host['mean_ep_len']:.1f} steps ({logs_host['mean_ep_len'] * HLC_DT:.1f}s)"
+                if done_cnt > 0.5
+                else "(no resets yet)"
             )
+            lines = [
+                "#" * 80,
+                f"{f'Learning iteration {u}/{num_updates}':^80}",
+                "",
+                _kv("Total steps", f"{env_steps:,}"),
+                _kv("Steps per second", f"{sps:,.0f}"),
+                _kv("Mean value loss", f"{logs_host['v_loss']:.4f}"),
+                _kv("Mean surrogate loss", f"{logs_host['pg_loss']:.4f}"),
+                _kv("Mean entropy", f"{logs_host['entropy']:.4f}"),
+                _kv("Approx KL", f"{logs_host['approx_kl']:.4f}"),
+                _kv("Mean action std", f"{logs_host['action_std']:.3f}"),
+                _kv("Mean affordance BCE", f"{logs_host['aff_bce']:.4f}"),
+                _kv("Mean affordance acc", f"{logs_host['aff_acc']:.3f}"),
+                _kv("Mean step reward", f"{logs_host['step_rew']:.4f}"),
+                _kv("Mean episode length", ep_len_str),
+                _kv("hlc/rew_alive", f"{logs_host['rew_alive']:+.4f}"),
+                _kv("hlc/rew_mode", f"{logs_host['rew_mode']:+.4f}"),
+                _kv("hlc/rew_narrow", f"{logs_host['rew_narrow']:+.4f}"),
+                _kv("hlc/rew_hall_center", f"{logs_host['rew_hall_center']:+.4f}"),
+                _kv("hlc/rew_margin", f"{logs_host['rew_margin']:+.4f}"),
+                _kv("hlc/rew_smooth", f"{logs_host['rew_smooth']:+.4f}"),
+                _kv("hlc/rew_sign_flip", f"{logs_host['rew_sign_flip']:+.4f}"),
+                _kv("hlc/rew_term", f"{logs_host['rew_term']:+.4f}"),
+                _kv("mode/stop_rew_s", f"{logs_host['mode_stop_rew']:+.3f}"),
+                _kv("mode/move_dir_rew_s", f"{logs_host['mode_move_rew']:+.3f}"),
+                _kv("mode/turn_rew_s", f"{logs_host['mode_turn_rew']:+.3f}"),
+                _kv("mode/climb_stairs_rew_s", f"{logs_host['mode_climb_rew']:+.3f}"),
+                _kv("mode/explore_rew_s", f"{logs_host['mode_explore_rew']:+.3f}"),
+                _kv("hlc/coll_per_1k", f"{logs_host['coll_per_1k']:.2f}"),
+            ]
             if has_fell:
-                row += f" | {logs_host.get('fell_per_1k', 0.0):7.2f}"
-            print(row)
+                lines.append(_kv("hlc/fell_per_1k", f"{logs_host.get('fell_per_1k', 0.0):.2f}"))
+            lines.extend(
+                [
+                    _kv("hlc/term_per_1k", f"{logs_host['term_per_1k']:.2f}"),
+                    _kv("hlc/cmd_vx_mean", f"{logs_host['cmd_vx_mean']:+.3f}"),
+                    _kv("hlc/cmd_vy_abs", f"{logs_host['cmd_vy_abs']:.3f}"),
+                    _kv("hlc/cmd_vw_abs", f"{logs_host['cmd_vw_abs']:.3f}"),
+                    _kv("hlc/obs_dist_mean", f"{logs_host['obs_dist']:.3f}"),
+                    _kv("hlc/in_narrow_frac", f"{logs_host['in_narrow_frac']:.4f}"),
+                    _kv("hlc/in_hallway_frac", f"{logs_host['in_hallway_frac']:.4f}"),
+                    _kv("hlc/on_stair_frac", f"{logs_host['on_stair']:.4f}"),
+                    _kv("hlc/new_cell_rate", f"{logs_host['new_cell']:.4f}"),
+                    "-" * 80,
+                    _kv("Iteration time", f"{iter_time:.2f}s"),
+                    _kv("Time elapsed", _fmt_hms(elapsed)),
+                    _kv("ETA", _fmt_hms(eta)),
+                ]
+            )
+            print("\n".join(lines), flush=True)
             if tb.active:
                 for k, v in logs_host.items():
                     tb._add(f"{cfg.tb_prefix}/{k}", v, env_steps)

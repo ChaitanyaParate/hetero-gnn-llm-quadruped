@@ -19,6 +19,8 @@ struct ColorSpec {
 std::string classify_shape(const std::vector<cv::Point>& contour,
                            double area,
                            const cv::Rect& bbox,
+                           int img_cols,
+                           int img_rows,
                            const std::string& color_name) {
   const double perimeter = cv::arcLength(contour, true);
   const double circularity =
@@ -47,8 +49,17 @@ std::string classify_shape(const std::vector<cv::Point>& contour,
   const double extent =
       area / static_cast<double>(std::max(bbox.width * bbox.height, 1));
 
-  if (circularity >= 0.83 && encl_fill >= 0.85 && approx_tight.size() >= 7 &&
-      aspect >= 0.75f && aspect <= 1.35f) {
+  const bool touches_border =
+      (bbox.x <= 2 || bbox.y <= 2 ||
+       bbox.x + bbox.width >= img_cols - 2 ||
+       bbox.y + bbox.height >= img_rows - 2);
+  const bool full_sphere =
+      (circularity >= 0.83 && encl_fill >= 0.85 && approx_tight.size() >= 7 &&
+       aspect >= 0.75f && aspect <= 1.35f);
+  const bool clipped_sphere =
+      (touches_border && circularity >= 0.80 && encl_fill >= 0.74 && solidity >= 0.92 &&
+       approx_tight.size() >= 6 && aspect >= 0.65f && aspect <= 1.50f);
+  if (full_sphere || clipped_sphere) {
     return "sphere";
   }
   if (approx.size() == 3 || (color_name == "orange" && aspect >= 0.95f && extent < 0.78)) {
@@ -154,7 +165,8 @@ std::vector<SegmentedObject> ColorShapeSegmenter::segment_rgb(const cv::Mat& rgb
         continue;
       }
 
-      const std::string shape = classify_shape(c, area, bbox, color_name);
+      const std::string shape =
+          classify_shape(c, area, bbox, rgb_img.cols, rgb_img.rows, color_name);
       const std::string label = build_semantic_label(color_name, shape);
       const double extent = area / static_cast<double>(std::max(bbox.width * bbox.height, 1));
       const float area_boost = static_cast<float>(std::min(area / (0.04 * img_area), 1.0));

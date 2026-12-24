@@ -1,6 +1,6 @@
 {
-  "checkpoint": "morpho_v2/checkpoints/hlc_stage2_scratch_narrow/best.pkl",
-  "env_steps": 4608000,
+  "checkpoint": "morpho_v2/checkpoints/hlc_stage2_nav_stairs/best.pkl",
+  "env_steps": 1351680,
   "hlc_dt": 0.1,
   "ego_grid_shape": [
     1,
@@ -64,5 +64,5 @@
     ]
   },
   "hidden_dim": 128,
-  "cpu_ort_latency_ms": 0.062199601999964216
+  "cpu_ort_latency_ms": 0.06346526500055916
 }

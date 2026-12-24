@@ -197,3 +197,55 @@ TEST(RollingElevationMapTest, EgoGridYawAlignedChannelsMatchHlcContract) {
   const std::vector<float> g_far = map.extract_ego_grid(3.0f, 3.0f, 0.56f, 0.0f, cfg);
   EXPECT_FLOAT_EQ(at(g_far, 2, 32, 32), 0.5f);
 }
+
+TEST(RollingElevationMapTest, SmallCubeAndLoftLedgeMarkedObstacle) {
+  RollingElevationMap map(47, 0.15f, 3);
+  std::vector<Eigen::Vector3f> pts;
+
+  for (float x = -1.5f; x <= 2.5f; x += 0.05f) {
+    for (float y = -2.0f; y <= 2.0f; y += 0.05f) {
+      float z = 0.0f;
+      // Small blue cube matching obj_backpack (0.32 x 0.44 x 0.44 m)
+      if (x >= 1.00f && x <= 1.32f && y >= -0.22f && y <= 0.22f) {
+        z = 0.44f;
+      // Sheer 0.36 m loft side ledge (no ramp)
+      } else if (x >= 0.80f && x <= 1.80f && y >= 0.80f && y <= 1.80f) {
+        z = 0.36f;
+      // Adjacent climbable 0.14 m stair step
+      } else if (x >= 0.80f && x <= 1.10f && y >= -1.50f && y <= -0.70f) {
+        z = 0.14f;
+      }
+      pts.emplace_back(x, y, z);
+    }
+  }
+
+  map.update_points(pts, 0.0f, 0.0f, 0.56f);
+
+  int cube_obs = 0;
+  int ledge_obs = 0;
+  int stair_ok = 0;
+  int stair_false_obs = 0;
+  for (int gx = 0; gx < map.grid_size(); ++gx) {
+    for (int gy = 0; gy < map.grid_size(); ++gy) {
+      const Eigen::Vector2f wxy = map.grid_to_world(gx, gy);
+      const CellClass cls = map.class_at(gx, gy);
+      if (wxy.x() >= 1.00f && wxy.x() <= 1.32f && wxy.y() >= -0.22f && wxy.y() <= 0.22f &&
+          cls == CellClass::Obstacle) {
+        ++cube_obs;
+      }
+      if (wxy.x() >= 0.80f && wxy.x() <= 1.80f && wxy.y() >= 0.80f && wxy.y() <= 1.80f &&
+          cls == CellClass::Obstacle) {
+        ++ledge_obs;
+      }
+      if (wxy.x() >= 0.80f && wxy.x() <= 1.10f && wxy.y() >= -1.50f && wxy.y() <= -0.70f) {
+        if (cls == CellClass::Stair) ++stair_ok;
+        if (cls == CellClass::Obstacle) ++stair_false_obs;
+      }
+    }
+  }
+
+  EXPECT_GT(cube_obs, 0);
+  EXPECT_GT(ledge_obs, 0);
+  EXPECT_GT(stair_ok, 0);
+  EXPECT_EQ(stair_false_obs, 0);
+}

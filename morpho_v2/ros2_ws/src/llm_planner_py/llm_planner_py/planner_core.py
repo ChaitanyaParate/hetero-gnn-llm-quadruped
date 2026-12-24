@@ -69,8 +69,8 @@ SYSTEM_PROMPT = (
     "1. LIVE CAMERA MATCH FIRST: If the user asked to find/go to an object AND a matching object\n"
     "   is visible in Live_Objects, DO NOT use GOTO_SPOT — visually approach it right now:\n"
     "   - If |bearing_deg| > 18: mode=TURN (turn=+0.7 if bearing_deg > 0 [left], -0.7 if < 0 [right]).\n"
-    "   - If |bearing_deg| <= 18 and dist_m > 1.3: mode=MOVE_DIR, dx=1.0, dy=0.0.\n"
-    "   - If dist_m <= 1.3: mode=STOP, done=true.\n"
+    "   - If |bearing_deg| <= 18 and dist_m > 1.05: mode=MOVE_DIR, dx=1.0, dy=0.0.\n"
+    "   - If dist_m <= 1.05: mode=STOP, done=true.\n"
     "2. AREA-BY-AREA OBJECT SEARCH: If the target object is NOT visible in Live_Objects AND\n"
     "   Unvisited_Areas is non-empty, pick ONE name from Unvisited_Areas and emit:\n"
     '   {"mode":"GOTO_SPOT","target":"<area_name>","scan":true,"done":false}\n'
@@ -109,12 +109,41 @@ _SYNONYMS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+_SEARCH_VERBS = frozenset({"find", "search", "look", "locate", "where", "get", "fetch", "bring"})
+
+
+def _is_close_word(a: str, b: str) -> bool:
+    """Return True if a == b, or both have len >= 4 and edit distance <= 1."""
+    if a == b:
+        return True
+    if len(a) < 4 or len(b) < 4 or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) <= 1
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long_):
+        if short[i] == long_[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+def _is_search_verb_token(tok: str) -> bool:
+    return tok in _SEARCH_VERBS or any(_is_close_word(tok, v) for v in _SEARCH_VERBS)
+
+
 def object_matches_command(label: str, user_command: str) -> bool:
     """Return True if a live camera/YOLO label matches ALL target keywords in user_command."""
     cmd_tokens = {
         tok
         for tok in re.findall(r"[a-z0-9]+", user_command.lower())
-        if tok not in _CMD_STOPWORDS and len(tok) >= 2
+        if tok not in _CMD_STOPWORDS and not _is_search_verb_token(tok) and len(tok) >= 2
     }
     if not cmd_tokens:
         return False
@@ -125,13 +154,10 @@ def object_matches_command(label: str, user_command: str) -> bool:
     )
 
 
-_SEARCH_VERBS = frozenset({"find", "search", "look", "locate", "where"})
-
-
 def is_search_command(user_command: str) -> bool:
-    """Return True if user_command asks to search/find an object."""
+    """Return True if user_command asks to search/find an object (tolerates 1-char typos)."""
     tokens = set(re.findall(r"[a-z0-9]+", user_command.lower()))
-    return bool(tokens & _SEARCH_VERBS)
+    return any(_is_search_verb_token(tok) for tok in tokens)
 
 
 def resolve_search_intent(
@@ -172,7 +198,7 @@ def resolve_search_intent(
 
     # Case B: During a search command with no matching object visible, never wander blindly
     if (
-        is_search_command(user_command)
+        (is_search_command(user_command) or bool(searched_areas))
         and not target_visible
         and ranked_unvisited
         and out.get("mode") in {"MOVE_DIR", "EXPLORE", "TURN"}
@@ -215,6 +241,14 @@ class ObjectMemory:
                 "bearing_deg": round(float(obj.get("bearing_deg", 0.0)), 1),
                 "score": round(float(obj.get("score", 0.0)), 2),
             }
+            pos = obj.get("pos_odom")
+            if isinstance(pos, (list, tuple)) and len(pos) == 3:
+                try:
+                    ox, oy, oz = float(pos[0]), float(pos[1]), float(pos[2])
+                    if math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz):
+                        entry["pos_odom"] = [ox, oy, oz]
+                except (TypeError, ValueError):
+                    pass
             self._items[label] = (now, entry)
         self._prune(now)
         return fresh_labels
@@ -234,6 +268,149 @@ class ObjectMemory:
             item["age_s"] = round(max(0.0, now - ts), 1)
             out.append(item)
         return out
+
+
+class VisualApproachTracker:
+    """Closed-loop 10 Hz visual approach over fused 3D pos_odom (survives brief pitch-outs)."""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.label: str = ""
+        self.pos_odom: Optional[Tuple[float, float, float]] = None
+        self.last_seen_ts: float = 0.0
+        self.aligning: bool = False
+        self.start_ts: float = 0.0
+        self.best_dist: float = float("inf")
+        self.progress_ts: float = 0.0
+
+    def reset(self) -> None:
+        self.active = False
+        self.label = ""
+        self.pos_odom = None
+        self.last_seen_ts = 0.0
+        self.aligning = False
+        self.start_ts = 0.0
+        self.best_dist = float("inf")
+        self.progress_ts = 0.0
+
+    def start_or_update(
+        self,
+        label: str,
+        dist_m: float,
+        bearing_deg: float,
+        pos_odom: Optional[Tuple[float, float, float]],
+        now: float,
+    ) -> bool:
+        """Start or refresh visual approach lock; returns True if newly locked."""
+        _ = (dist_m, bearing_deg)
+        if pos_odom is None or len(pos_odom) != 3:
+            return False
+        ox, oy, oz = float(pos_odom[0]), float(pos_odom[1]), float(pos_odom[2])
+        if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz)):
+            return False
+
+        newly_started = not self.active
+        self.active = True
+        self.label = str(label)
+        self.pos_odom = (ox, oy, oz)
+        self.last_seen_ts = float(now)
+        if newly_started:
+            self.start_ts = float(now)
+            self.progress_ts = float(now)
+            self.best_dist = float("inf")
+            self.aligning = False
+        return newly_started
+
+    def step(
+        self,
+        x: float,
+        y: float,
+        base_z: float,
+        yaw: float,
+        now: float,
+    ) -> Tuple[Dict[str, Any], str]:
+        """Compute one closed-loop HLC command -> (cmd, 'APPROACHING'|'ARRIVED'|'LOST')."""
+        if not self.active or self.pos_odom is None:
+            return {
+                "mode": "STOP",
+                "dx": 0.0,
+                "dy": 0.0,
+                "turn": 0.0,
+                "speed": 0.0,
+            }, "LOST"
+
+        wx = self.pos_odom[0] - x
+        wy = self.pos_odom[1] - y
+        cy = math.cos(yaw)
+        sy = math.sin(yaw)
+        bx = cy * wx + sy * wy
+        by = -sy * wx + cy * wy
+        dist = math.hypot(bx, by)
+        bearing = math.atan2(by, bx)
+
+        stop_dist = 1.10 if abs(self.pos_odom[2] - base_z) > 0.25 else 1.00
+        if dist <= stop_dist:
+            return {
+                "mode": "STOP",
+                "dx": 0.0,
+                "dy": 0.0,
+                "turn": 0.0,
+                "speed": 0.0,
+                "done": True,
+            }, "ARRIVED"
+
+        if dist <= self.best_dist - 0.35:
+            self.best_dist = dist
+            self.progress_ts = float(now)
+        elif (float(now) - self.last_seen_ts) > 12.0 or (float(now) - self.progress_ts) > 6.0:
+            return {
+                "mode": "STOP",
+                "dx": 0.0,
+                "dy": 0.0,
+                "turn": 0.0,
+                "speed": 0.0,
+                "done": False,
+            }, "LOST"
+
+        abs_b = abs(bearing)
+        if self.aligning:
+            if abs_b < 0.18:
+                self.aligning = False
+        else:
+            if abs_b > 0.40:
+                self.aligning = True
+
+        if self.aligning:
+            turn = 0.75 if bearing > 0.0 else -0.75
+            return {
+                "mode": "TURN",
+                "dx": 0.0,
+                "dy": 0.0,
+                "turn": turn,
+                "speed": 0.75,
+            }, "APPROACHING"
+
+        return {
+            "mode": "MOVE_DIR",
+            "dx": round(math.cos(bearing), 3),
+            "dy": round(math.sin(bearing), 3),
+            "turn": 0.0,
+            "speed": 0.62 if dist < 1.7 else 0.80,
+        }, "APPROACHING"
+
+
+def should_route_via_map_to_target(
+    pos_odom: Tuple[float, float, float],
+    robot_xyz: Tuple[float, float, float],
+    nearest_spot_z: Optional[float],
+    dist_m: float,
+) -> bool:
+    """Return True when a detected target sits on a higher platform reached via map stairs."""
+    if dist_m <= 1.10 or nearest_spot_z is None:
+        return False
+    return (float(pos_odom[2]) - float(robot_xyz[2])) > 0.30 and (
+        float(nearest_spot_z) - float(robot_xyz[2])
+    ) > 0.25
 
 
 def try_fast_command(user_command: str) -> Optional[Dict[str, Any]]:
@@ -486,9 +663,12 @@ __all__ = [
     "SYSTEM_PROMPT",
     "ObjectMemory",
     "OllamaClient",
+    "VisualApproachTracker",
     "build_user_prompt",
     "classify_floor",
     "object_matches_command",
+    "resolve_search_intent",
+    "should_route_via_map_to_target",
     "to_hlc_intent_json",
     "try_fast_command",
     "validate_llm_intent",

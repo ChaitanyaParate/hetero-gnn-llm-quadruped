@@ -26,6 +26,11 @@ from .hlc_env import (
     CLS_OBSTACLE,
     CLS_STAIR,
     HLC_DT,
+    MODE_CLIMB_STAIRS,
+    MODE_EXPLORE,
+    MODE_MOVE_DIR,
+    MODE_STOP,
+    MODE_TURN,
     NOVELTY_NX,
     NOVELTY_NY,
     WORLD_NX,
@@ -38,6 +43,7 @@ from .hlc_env import (
     HlcSurrogateEnv,
     build_hlc_map_bank,
     compute_hlc_mode_reward,
+    compute_hlc_narrow_reward,
     map_hlc_action,
 )
 from .networks import AsymmetricHeteroGNNActorCritic
@@ -51,14 +57,13 @@ class HlcMjxEnvConfig(HlcEnvConfig):
 
     demo_xml: str = "morpho_v2/assets/anybotics_anymal_c/demo_apartment.xml"
     llc_checkpoint: str = "morpho_v2/checkpoints/stair_recovery_gnn/best.pkl"
-    episode_length: int = 250  # 25 s @ 10 Hz
+    episode_length: int = 600  # 60 s (1 min) @ 10 Hz
     llc_substeps: int = 5      # 5 x 50 Hz = 10 Hz HLC
     enable_dr: bool = True
     obs_noise_scale: float = 1.0
     lidar_noise_scale: float = 1.0
     long_stair_spawn_prob: float = 0.25
     stair_spawn_prob: float = 0.25
-    w_fall: float = -15.0
     apartment_prob: float = 1.0
 
 
@@ -183,10 +188,36 @@ class HlcMjxEnv:
         zero_f = jnp.float32(0.0)
         metrics = {
             "reward": zero_f,
+            "rew_alive": zero_f,
+            "rew_mode": zero_f,
+            "rew_narrow": zero_f,
+            "rew_hall_center": zero_f,
+            "rew_margin": zero_f,
+            "rew_smooth": zero_f,
+            "rew_sign_flip": zero_f,
+            "rew_term": zero_f,
+            "mode_stop_mask": zero_f,
+            "mode_move_mask": zero_f,
+            "mode_turn_mask": zero_f,
+            "mode_climb_mask": zero_f,
+            "mode_explore_mask": zero_f,
+            "mode_stop_val": zero_f,
+            "mode_move_val": zero_f,
+            "mode_turn_val": zero_f,
+            "mode_climb_val": zero_f,
+            "mode_explore_val": zero_f,
             "collided": zero_f,
             "fell": zero_f,
+            "terminated": zero_f,
+            "done": zero_f,
+            "ep_len_done": zero_f,
+            "cmd_vx": zero_f,
+            "cmd_vy_abs": zero_f,
+            "cmd_vw_abs": zero_f,
             "new_cell": zero_f,
             "obs_dist": jnp.float32(1.0),
+            "in_narrow": zero_f,
+            "in_hallway": zero_f,
             "on_stair": obs.priv_state[4],
         }
         return HlcMjxEnvState(
@@ -306,8 +337,16 @@ class HlcMjxEnv:
             vw_new,
         ), _ = jax.lax.scan(substep_fn, init_carry, None, length=self.cfg.llc_substeps)
 
-        x_new = jnp.clip(x_new, WORLD_X_MIN + 0.1, WORLD_X_MIN + WORLD_NX * WORLD_RES - 0.1)
-        y_new = jnp.clip(y_new, WORLD_Y_MIN + 0.1, WORLD_Y_MIN + WORLD_NY * WORLD_RES - 0.1)
+        x_new = jnp.clip(
+            x_new,
+            self.maps.world_x_min + 0.1,
+            self.maps.world_x_min + self.maps.world_nx * WORLD_RES - 0.1,
+        )
+        y_new = jnp.clip(
+            y_new,
+            self.maps.world_y_min + 0.1,
+            self.maps.world_y_min + self.maps.world_ny * WORLD_RES - 0.1,
+        )
         c_y = jnp.cos(yaw_new)
         s_y = jnp.sin(yaw_new)
 
@@ -371,7 +410,7 @@ class HlcMjxEnv:
         st_dir_w = stair_dir_map[ix_c, iy_c]
         st_bx = c_y * st_dir_w[0] + s_y * st_dir_w[1]
         st_by = -s_y * st_dir_w[0] + c_y * st_dir_w[1]
-        r_mode = compute_hlc_mode_reward(
+        r_mode, mode_info = compute_hlc_mode_reward(
             intent=state.intent,
             cmd=cmd,
             vx_new=vx_new,
@@ -389,17 +428,35 @@ class HlcMjxEnv:
             is_new_cell=is_new_cell,
             clean_ranges=clean_ranges,
             idx_f=sh._idx_f,
+            stair_f=aff_target[4],
         )
 
-        near_obs = (obs_dist < self.cfg.obs_margin_thresh).astype(jnp.float32)
-        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.12) * near_obs
-        r_smooth = self.cfg.w_smooth * jnp.sum(jnp.square(cmd - state.prev_cmd))
-        r_term = jnp.where(
-            collided,
-            jnp.float32(self.cfg.w_collision),
-            jnp.where(fell, jnp.float32(self.cfg.w_fall), jnp.float32(0.0)),
+        r_narrow, in_narrow_f = compute_hlc_narrow_reward(
+            state.intent,
+            vx_new,
+            vy_new,
+            obs_dist,
+            clean_ranges,
+            terminated_bool,
+            self.cfg.w_narrow_space,
         )
-        reward = (self.cfg.w_alive + r_mode + r_margin + r_smooth) * HLC_DT + r_term
+        near_obs = (obs_dist < self.cfg.obs_margin_thresh).astype(jnp.float32)
+        r_margin = self.cfg.w_obs_margin * jnp.exp(-obs_dist / 0.10) * near_obs
+        dcmd = cmd - state.prev_cmd
+        r_smooth = self.cfg.w_smooth * (dcmd[0] * dcmd[0] + 1.8 * dcmd[1] * dcmd[1] + 1.8 * dcmd[2] * dcmd[2])
+        vy_flip = ((cmd[1] * state.prev_cmd[1]) < -1.0e-4).astype(jnp.float32) * (
+            jnp.minimum(jnp.abs(cmd[1]), jnp.abs(state.prev_cmd[1])) / 0.40
+        )
+        vw_flip = ((cmd[2] * state.prev_cmd[2]) < -1.0e-4).astype(jnp.float32) * (
+            jnp.minimum(jnp.abs(cmd[2]), jnp.abs(state.prev_cmd[2])) / 0.90
+        )
+        r_sign_flip = self.cfg.w_sign_flip * (vy_flip + vw_flip)
+        r_term = jnp.where(
+            terminated_bool,
+            jnp.float32(self.cfg.w_termination),
+            jnp.float32(0.0),
+        )
+        reward = (self.cfg.w_alive + r_mode + r_narrow + r_margin + r_smooth + r_sign_flip) * HLC_DT + r_term
 
         truncated_bool = (next_step >= self.cfg.episode_length) & (~terminated_bool)
         done_bool = terminated_bool | truncated_bool
@@ -416,12 +473,44 @@ class HlcMjxEnv:
         )
         next_obs_merged = jax.tree_util.tree_map(sel, rst.obs, next_obs)
 
+        active_mode = mode_info["mode"]
+        m_stop = (active_mode == MODE_STOP).astype(jnp.float32)
+        m_move = (active_mode == MODE_MOVE_DIR).astype(jnp.float32)
+        m_turn = (active_mode == MODE_TURN).astype(jnp.float32)
+        m_climb = (active_mode == MODE_CLIMB_STAIRS).astype(jnp.float32)
+        m_explore = (active_mode == MODE_EXPLORE).astype(jnp.float32)
         metrics = {
-            "reward": reward,
+            "reward": reward.astype(jnp.float32),
+            "rew_alive": jnp.float32(self.cfg.w_alive * HLC_DT),
+            "rew_mode": (r_mode * HLC_DT).astype(jnp.float32),
+            "rew_narrow": (r_narrow * HLC_DT).astype(jnp.float32),
+            "rew_hall_center": (mode_info["r_hall_center"] * HLC_DT).astype(jnp.float32),
+            "rew_margin": (r_margin * HLC_DT).astype(jnp.float32),
+            "rew_smooth": (r_smooth * HLC_DT).astype(jnp.float32),
+            "rew_sign_flip": (r_sign_flip * HLC_DT).astype(jnp.float32),
+            "rew_term": r_term.astype(jnp.float32),
+            "mode_stop_mask": m_stop,
+            "mode_move_mask": m_move,
+            "mode_turn_mask": m_turn,
+            "mode_climb_mask": m_climb,
+            "mode_explore_mask": m_explore,
+            "mode_stop_val": (m_stop * mode_info["r_stop"]).astype(jnp.float32),
+            "mode_move_val": (m_move * mode_info["r_move"]).astype(jnp.float32),
+            "mode_turn_val": (m_turn * mode_info["r_turn"]).astype(jnp.float32),
+            "mode_climb_val": (m_climb * mode_info["r_climb"]).astype(jnp.float32),
+            "mode_explore_val": (m_explore * mode_info["r_explore"]).astype(jnp.float32),
             "collided": collided.astype(jnp.float32),
             "fell": fell.astype(jnp.float32),
+            "terminated": terminated_bool.astype(jnp.float32),
+            "done": done_bool.astype(jnp.float32),
+            "ep_len_done": jnp.where(done_bool, next_step.astype(jnp.float32), jnp.float32(0.0)),
+            "cmd_vx": cmd[0].astype(jnp.float32),
+            "cmd_vy_abs": jnp.abs(cmd[1]).astype(jnp.float32),
+            "cmd_vw_abs": jnp.abs(cmd[2]).astype(jnp.float32),
             "new_cell": is_new_cell.astype(jnp.float32),
-            "obs_dist": obs_dist,
+            "obs_dist": obs_dist.astype(jnp.float32),
+            "in_narrow": in_narrow_f.astype(jnp.float32),
+            "in_hallway": mode_info["in_hallway"].astype(jnp.float32),
             "on_stair": on_stair.astype(jnp.float32),
         }
 

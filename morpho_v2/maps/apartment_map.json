@@ -444,8 +444,8 @@
     },
     {
       "id": 49,
-      "x": 3.417,
-      "y": 5.245,
+      "x": 3.35,
+      "y": 5.5,
       "z": 0.683,
       "floor": "downstairs",
       "is_stair": false,
@@ -454,7 +454,7 @@
     {
       "id": 50,
       "x": 4.063,
-      "y": 5.185,
+      "y": 5.5,
       "z": 0.884,
       "floor": "downstairs_low_platform",
       "is_stair": true,
@@ -463,7 +463,7 @@
     {
       "id": 51,
       "x": 4.784,
-      "y": 5.047,
+      "y": 5.5,
       "z": 1.084,
       "floor": "downstairs_low_platform",
       "is_stair": true,
@@ -472,7 +472,7 @@
     {
       "id": 52,
       "x": 5.49,
-      "y": 4.897,
+      "y": 5.5,
       "z": 1.286,
       "floor": "climbing_to_2nd_floor",
       "is_stair": true,
@@ -481,7 +481,7 @@
     {
       "id": 53,
       "x": 5.826,
-      "y": 5.132,
+      "y": 5.5,
       "z": 1.486,
       "floor": "climbing_to_2nd_floor",
       "is_stair": true,
@@ -507,17 +507,17 @@
     },
     {
       "id": 56,
-      "x": 8.795,
-      "y": 7.121,
-      "z": 1.661,
+      "x": 8.79,
+      "y": 6.85,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 57,
-      "x": 10.045,
-      "y": 7.194,
+      "x": 9.9,
+      "y": 6.85,
       "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
@@ -525,17 +525,17 @@
     },
     {
       "id": 58,
-      "x": 11.297,
-      "y": 7.189,
-      "z": 1.657,
+      "x": 10.9,
+      "y": 6.75,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 59,
-      "x": 12.544,
-      "y": 7.271,
+      "x": 10.8,
+      "y": 6.2,
       "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
@@ -543,53 +543,53 @@
     },
     {
       "id": 60,
-      "x": 13.224,
-      "y": 6.221,
-      "z": 1.658,
+      "x": 10.75,
+      "y": 4.95,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 61,
-      "x": 13.258,
-      "y": 4.971,
-      "z": 1.658,
+      "x": 10.5,
+      "y": 3.7,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 62,
-      "x": 13.293,
-      "y": 3.721,
-      "z": 1.677,
+      "x": 10.35,
+      "y": 2.35,
+      "z": 1.68,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 63,
-      "x": 13.192,
-      "y": 2.474,
-      "z": 1.662,
+      "x": 10.55,
+      "y": 1.25,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 64,
-      "x": 13.275,
-      "y": 1.226,
-      "z": 1.663,
+      "x": 11.4,
+      "y": 1.25,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": "upstairs_north_center"
     },
     {
       "id": 65,
-      "x": 13.235,
-      "y": -0.025,
+      "x": 11.2,
+      "y": 0.25,
       "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
@@ -597,17 +597,17 @@
     },
     {
       "id": 66,
-      "x": 12.053,
-      "y": -0.439,
-      "z": 1.673,
+      "x": 10.8,
+      "y": -0.65,
+      "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 67,
-      "x": 11.011,
-      "y": 0.253,
+      "x": 10.45,
+      "y": -1.65,
       "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
@@ -615,74 +615,74 @@
     },
     {
       "id": 68,
-      "x": 10.229,
-      "y": -0.723,
-      "z": 1.662,
+      "x": 10.05,
+      "y": -2.55,
+      "z": 1.66,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 69,
-      "x": 9.995,
-      "y": -1.951,
-      "z": 1.667,
+      "x": 9.95,
+      "y": -3.65,
+      "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 70,
-      "x": 9.907,
-      "y": -3.198,
-      "z": 1.668,
+      "x": 9.95,
+      "y": -4.55,
+      "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 71,
-      "x": 9.846,
-      "y": -4.447,
-      "z": 1.673,
+      "x": 9.9,
+      "y": -5.3,
+      "z": 1.67,
       "floor": "upstairs",
       "is_stair": false,
       "spot": ""
     },
     {
       "id": 72,
-      "x": 10.707,
-      "y": -5.339,
-      "z": 1.846,
+      "x": 10.7,
+      "y": -5.3,
+      "z": 1.85,
       "floor": "upstairs",
       "is_stair": true,
       "spot": ""
     },
     {
       "id": 73,
-      "x": 11.806,
-      "y": -5.908,
-      "z": 2.034,
+      "x": 11.8,
+      "y": -5.3,
+      "z": 2.03,
       "floor": "upstairs",
-      "is_stair": true,
+      "is_stair": false,
       "spot": "upstairs_north_east"
     },
     {
       "id": 74,
-      "x": 10.683,
-      "y": -6.433,
-      "z": 1.865,
+      "x": 10.7,
+      "y": -6.3,
+      "z": 1.85,
       "floor": "upstairs",
       "is_stair": true,
       "spot": ""
     },
     {
       "id": 75,
-      "x": 9.885,
-      "y": -6.561,
-      "z": 1.664,
+      "x": 9.8,
+      "y": -6.5,
+      "z": 1.66,
       "floor": "upstairs",
-      "is_stair": true,
+      "is_stair": false,
       "spot": ""
     },
     {
@@ -1158,49 +1158,49 @@
     {
       "u": 48,
       "v": 49,
-      "cost": 1.251,
+      "cost": 1.338,
       "is_stair": false
     },
     {
       "u": 29,
       "v": 49,
-      "cost": 1.043,
+      "cost": 1.122,
       "is_stair": false
     },
     {
       "u": 30,
       "v": 49,
-      "cost": 1.319,
+      "cost": 1.123,
       "is_stair": false
     },
     {
       "u": 49,
       "v": 50,
-      "cost": 0.679,
+      "cost": 0.741,
       "is_stair": true
     },
     {
       "u": 50,
       "v": 51,
-      "cost": 0.761,
+      "cost": 0.748,
       "is_stair": true
     },
     {
       "u": 51,
       "v": 52,
-      "cost": 0.749,
+      "cost": 0.734,
       "is_stair": true
     },
     {
       "u": 52,
       "v": 53,
-      "cost": 0.456,
+      "cost": 0.391,
       "is_stair": true
     },
     {
       "u": 53,
       "v": 54,
-      "cost": 1.255,
+      "cost": 1.188,
       "is_stair": true
     },
     {
@@ -1212,25 +1212,25 @@
     {
       "u": 55,
       "v": 56,
-      "cost": 1.251,
+      "cost": 1.161,
       "is_stair": false
     },
     {
       "u": 56,
       "v": 57,
-      "cost": 1.252,
+      "cost": 1.11,
       "is_stair": false
     },
     {
       "u": 57,
       "v": 58,
-      "cost": 1.252,
+      "cost": 1.005,
       "is_stair": false
     },
     {
       "u": 58,
       "v": 59,
-      "cost": 1.25,
+      "cost": 0.559,
       "is_stair": false
     },
     {
@@ -1242,115 +1242,103 @@
     {
       "u": 60,
       "v": 61,
-      "cost": 1.25,
+      "cost": 1.275,
       "is_stair": false
     },
     {
       "u": 61,
       "v": 62,
-      "cost": 1.251,
+      "cost": 1.358,
       "is_stair": false
     },
     {
       "u": 62,
       "v": 63,
-      "cost": 1.251,
+      "cost": 1.118,
       "is_stair": false
     },
     {
       "u": 63,
       "v": 64,
-      "cost": 1.251,
+      "cost": 0.85,
       "is_stair": false
     },
     {
       "u": 64,
       "v": 65,
-      "cost": 1.252,
+      "cost": 1.02,
       "is_stair": false
     },
     {
       "u": 65,
       "v": 66,
-      "cost": 1.252,
+      "cost": 0.985,
       "is_stair": false
     },
     {
       "u": 66,
       "v": 67,
-      "cost": 1.251,
+      "cost": 1.06,
       "is_stair": false
     },
     {
       "u": 67,
       "v": 68,
-      "cost": 1.251,
+      "cost": 0.985,
       "is_stair": false
     },
     {
       "u": 66,
       "v": 68,
-      "cost": 1.846,
+      "cost": 2.043,
       "is_stair": false
     },
     {
       "u": 68,
       "v": 69,
-      "cost": 1.25,
+      "cost": 1.105,
       "is_stair": false
     },
     {
       "u": 69,
       "v": 70,
-      "cost": 1.25,
+      "cost": 0.9,
       "is_stair": false
     },
     {
       "u": 70,
       "v": 71,
-      "cost": 1.25,
+      "cost": 0.752,
       "is_stair": false
     },
     {
       "u": 71,
       "v": 72,
-      "cost": 1.252,
+      "cost": 0.82,
       "is_stair": true
     },
     {
       "u": 72,
       "v": 73,
-      "cost": 1.252,
+      "cost": 1.115,
       "is_stair": true
     },
     {
       "u": 73,
       "v": 74,
-      "cost": 1.251,
+      "cost": 1.497,
       "is_stair": true
-    },
-    {
-      "u": 72,
-      "v": 74,
-      "cost": 1.094,
-      "is_stair": false
     },
     {
       "u": 74,
       "v": 75,
-      "cost": 0.833,
-      "is_stair": true
-    },
-    {
-      "u": 72,
-      "v": 75,
-      "cost": 1.484,
+      "cost": 0.941,
       "is_stair": true
     },
     {
       "u": 75,
       "v": 76,
-      "cost": 1.251,
+      "cost": 1.177,
       "is_stair": false
     },
     {

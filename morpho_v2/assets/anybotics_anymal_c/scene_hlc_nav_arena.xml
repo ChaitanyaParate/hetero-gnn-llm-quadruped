@@ -1,0 +1,201 @@
+<mujoco model="anymal_c hlc_nav_6tile_arena">
+  <include file="anymal_c_v2.xml"/>
+
+  <visual>
+    <headlight diffuse="0.65 0.65 0.65" ambient="0.35 0.35 0.35" specular="0.1 0.1 0.1"/>
+    <rgba haze="0.15 0.22 0.30 1"/>
+    <global azimuth="135" elevation="-35" offwidth="640" offheight="480"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.35 0.55 0.78" rgb2="0.06 0.09 0.14"
+      width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+      rgb1="0.24 0.27 0.31" rgb2="0.18 0.20 0.24" markrgb="0.50 0.54 0.58"
+      width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="24 16" reflectance="0.10"/>
+    <material name="wall_mat" rgba="0.72 0.70 0.65 1" roughness="0.8"/>
+    <material name="hall_mat" rgba="0.35 0.55 0.75 1" roughness="0.7"/>
+    <material name="trap_mat" rgba="0.72 0.28 0.24 1" roughness="0.7"/>
+    <material name="cardbox_mat" rgba="0.66 0.50 0.30 1" roughness="0.8"/>
+    <material name="crate_mat" rgba="0.48 0.34 0.20 1" roughness="0.75"/>
+    <material name="fence_mat" rgba="0.92 0.72 0.14 1" roughness="0.5"/>
+    <material name="box_mat" rgba="0.62 0.36 0.58 1" roughness="0.7"/>
+    <material name="pillar_mat" rgba="0.26 0.62 0.52 1" roughness="0.6"/>
+    <material name="stair_mat" rgba="0.46 0.44 0.40 1" roughness="0.7"/>
+    <material name="step_mat" rgba="0.42 0.48 0.52 1" roughness="0.72"/>
+    <material name="terrace_mat" rgba="0.38 0.42 0.46 1" roughness="0.70"/>
+    <material name="upstairs_floor_mat" rgba="0.34 0.30 0.26 1" roughness="0.65"/>
+  </asset>
+
+  <worldbody>
+    <light pos="-10 0 12.0" dir="0 0 -1" directional="true"/>
+    <light pos="10 0 12.0" dir="0 0 -1" diffuse="0.55 0.55 0.55" directional="false"/>
+
+    <!-- Ground plane (48 m x 32 m 6-tile arena, group=0 for LiDAR) -->
+    <geom name="floor_ground" type="plane" size="0 0 0.05" group="0"
+      material="groundplane" friction="0.9 0.02 0.01"/>
+
+    <!-- ================================================================== -->
+    <!-- OUTER PERIMETER & 6-TILE DIVIDER WALLS (7 boxes, 16m x 16m tiles)  -->
+    <!-- ================================================================== -->
+    <geom name="wall_outer_w" type="box" pos="-24.1200 0.0000 0.6500" size="0.1200 16.2400 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_outer_e" type="box" pos="24.1200 0.0000 0.6500" size="0.1200 16.2400 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_outer_s" type="box" pos="0.0000 -16.1200 0.6500" size="24.2400 0.1200 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_outer_n" type="box" pos="0.0000 16.1200 0.6500" size="24.2400 0.1200 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_div_x1" type="box" pos="-8.0000 0.0000 0.6500" size="0.1200 16.0000 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_div_x2" type="box" pos="8.0000 0.0000 0.6500" size="0.1200 16.0000 0.6500" group="0" material="wall_mat"/>
+    <geom name="wall_div_y0" type="box" pos="0.0000 0.0000 0.6500" size="24.0000 0.1200 0.6500" group="0" material="wall_mat"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (0,0) industrial_warehouse: x in [-24,-8], y in [-16,0]       -->
+    <!--   Stepped central loading dock (0.10/0.20m) + 10cm aisle curbs     -->
+    <!-- ================================================================== -->
+    <geom name="step_wh_0" type="box" pos="-16.0000 -8.0000 0.0500" size="2.6000 2.4000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_wh" type="box" pos="-16.0000 -8.0000 0.1000" size="2.2000 2.0000 0.1000" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_wh_n" type="box" pos="-16.0000 -3.0000 0.0500" size="7.2000 0.8500 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_wh_s" type="box" pos="-16.0000 -13.0000 0.0500" size="7.2000 0.8500 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="obs_wh_ut1_back" type="box" pos="-21.5000 -8.0000 0.6000" size="0.1300 1.2000 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_ut1_n" type="box" pos="-20.4000 -6.9300 0.6000" size="1.1000 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_ut1_s" type="box" pos="-20.4000 -9.0700 0.6000" size="1.1000 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_ut2_back" type="box" pos="-10.5000 -8.0000 0.6000" size="0.1300 1.2000 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_ut2_n" type="box" pos="-11.6000 -6.9300 0.6000" size="1.1000 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_ut2_s" type="box" pos="-11.6000 -9.0700 0.6000" size="1.1000 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_wh_b1" type="box" pos="-19.8000 -3.2000 0.6000" size="0.5500 0.4800 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b2" type="box" pos="-16.2000 -2.8000 0.6500" size="0.6500 0.5000 0.5500" group="0" material="crate_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b3" type="box" pos="-12.6000 -3.0000 0.5500" size="0.4800 0.4800 0.4500" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b4" type="box" pos="-20.2000 -12.8000 0.6500" size="0.5800 0.5000 0.5500" group="0" material="crate_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b5" type="box" pos="-16.0000 -13.1000 0.5800" size="0.6200 0.4600 0.4800" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b6" type="box" pos="-12.2000 -12.6000 0.6000" size="0.5000 0.5500 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b7" type="box" pos="-18.5000 -5.2000 0.4500" size="0.4500 0.4500 0.4500" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_b8" type="box" pos="-13.4000 -10.8000 0.5500" size="0.5200 0.4800 0.5500" group="0" material="crate_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_fence1" type="box" pos="-16.0000 -5.2000 0.5500" size="1.3000 0.1100 0.5500" group="0" material="fence_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_wh_fence2" type="box" pos="-16.0000 -10.8000 0.5500" size="1.3000 0.1100 0.5500" group="0" material="fence_mat" friction="0.8 0.02 0.01"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (1,0) narrow_hallway_arena: x in [-8,+8], y in [-16,0]        -->
+    <!--   L-hallway w=1.50m w/ 3-step bridge, parallel w=1.32m & w=1.30m   -->
+    <!-- ================================================================== -->
+    <geom name="wall_hall_l1_s" type="box" pos="0.1300 -11.1700 0.6250" size="5.1300 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="wall_hall_l1_n" type="box" pos="-0.7500 -9.4100 0.6250" size="4.2500 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="wall_hall_l2_e" type="box" pos="5.1300 -7.8000 0.6250" size="0.1300 3.3000 0.6250" group="0" material="hall_mat"/>
+    <geom name="wall_hall_l2_w" type="box" pos="3.3700 -7.0200 0.6250" size="0.1300 2.5200 0.6250" group="0" material="hall_mat"/>
+    <geom name="step_hall_u0" type="box" pos="-2.4500 -10.2900 0.0500" size="0.1750 0.7500 0.0500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_hall_u1" type="box" pos="-2.1000 -10.2900 0.1000" size="0.1750 0.7500 0.1000" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_hall_u2" type="box" pos="-1.7500 -10.2900 0.1500" size="0.1750 0.7500 0.1500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_hall" type="box" pos="-0.9500 -10.2900 0.1500" size="0.6250 0.7500 0.1500" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_hall_d0" type="box" pos="-0.1500 -10.2900 0.1000" size="0.1750 0.7500 0.1000" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_hall_d1" type="box" pos="0.2000 -10.2900 0.0500" size="0.1750 0.7500 0.0500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="wall_hall_s1" type="box" pos="-2.2000 -6.2800 0.6250" size="2.7000 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="wall_hall_s2" type="box" pos="-2.2000 -4.7000 0.6250" size="2.7000 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="step_hall_s_u0" type="box" pos="-2.8000 -5.4900 0.0500" size="0.2000 0.6600 0.0500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_hall_s" type="box" pos="-2.2000 -5.4900 0.1000" size="0.4000 0.6600 0.1000" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_hall_s_d0" type="box" pos="-1.6000 -5.4900 0.0500" size="0.2000 0.6600 0.0500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="wall_hall_t1" type="box" pos="0.0000 -3.2700 0.6250" size="2.2500 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="wall_hall_t2" type="box" pos="0.0000 -1.7100 0.6250" size="2.2500 0.1300 0.6250" group="0" material="hall_mat"/>
+    <geom name="step_hall_t_pad" type="box" pos="0.0000 -2.4900 0.0500" size="1.1000 0.6500 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (2,0) three_sided_trap_arena: x in [+8,+24], y in [-16,0]     -->
+    <!--   3-tier concentric stepped plaza under primary central U-trap     -->
+    <!-- ================================================================== -->
+    <geom name="step_tr_0" type="box" pos="16.0000 -8.0000 0.0400" size="3.6000 3.6000 0.0400" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_tr_1" type="box" pos="16.0000 -8.0000 0.0800" size="3.2000 3.2000 0.0800" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_tr" type="box" pos="16.0000 -8.0000 0.1200" size="2.8000 2.8000 0.1200" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="obs_tr_main_back" type="box" pos="17.2000 -8.0000 0.8650" size="0.1300 1.2000 0.6250" group="0" material="trap_mat"/>
+    <geom name="obs_tr_main_n" type="box" pos="16.0000 -6.9300 0.8650" size="1.2000 0.1300 0.6250" group="0" material="trap_mat"/>
+    <geom name="obs_tr_main_s" type="box" pos="16.0000 -9.0700 0.8650" size="1.2000 0.1300 0.6250" group="0" material="trap_mat"/>
+    <geom name="obs_tr_n_back" type="box" pos="16.0000 -1.9500 0.6000" size="1.1500 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_n_e" type="box" pos="17.0200 -3.0000 0.6000" size="0.1300 1.0500 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_n_w" type="box" pos="14.9800 -3.0000 0.6000" size="0.1300 1.0500 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_s_back" type="box" pos="16.0000 -14.0500 0.6000" size="1.1500 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_s_e" type="box" pos="17.0200 -13.0000 0.6000" size="0.1300 1.0500 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_s_w" type="box" pos="14.9800 -13.0000 0.6000" size="0.1300 1.0500 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_e_back" type="box" pos="22.0500 -8.0000 0.6000" size="0.1300 1.1500 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_e_n" type="box" pos="21.0000 -6.9800 0.6000" size="1.0500 0.1300 0.6000" group="0" material="trap_mat"/>
+    <geom name="obs_tr_e_s" type="box" pos="21.0000 -9.0200 0.6000" size="1.0500 0.1300 0.6000" group="0" material="trap_mat"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (0,1) repeated_boxes: x in [-24,-8], y in [0,+16]             -->
+    <!--   Multi-level stepped west/east terraces + central 10cm curb pad   -->
+    <!-- ================================================================== -->
+    <geom name="step_rb_w" type="box" pos="-21.3500 8.0000 0.0500" size="2.6500 7.7500 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_rb_w" type="box" pos="-21.4000 8.0000 0.1000" size="2.4000 7.5000 0.1000" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_rb_e" type="box" pos="-10.6500 8.0000 0.0500" size="2.6500 7.7500 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_deck_rb_e" type="box" pos="-10.6000 8.0000 0.1000" size="2.4000 7.5000 0.1000" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_rb_mid" type="box" pos="-16.0000 8.0000 0.0500" size="2.2000 3.2000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="obs_box_0" type="box" pos="-21.2000 13.0000 0.7000" size="0.5800 0.4800 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_1" type="box" pos="-17.6000 13.2000 0.6000" size="0.6200 0.5000 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_2" type="box" pos="-14.0000 12.8000 0.5000" size="0.5000 0.5500 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_3" type="box" pos="-10.6000 13.0000 0.8000" size="0.5600 0.4600 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_4" type="box" pos="-21.4000 9.6000 0.7000" size="0.5200 0.5400 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_5" type="box" pos="-18.6000 9.8000 0.6000" size="0.4800 0.4800 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_6" type="box" pos="-13.4000 9.4000 0.5000" size="0.5400 0.4600 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_7" type="box" pos="-10.8000 9.2000 0.8000" size="0.5800 0.5000 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_8" type="box" pos="-21.0000 5.2000 0.7000" size="0.5600 0.4800 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_9" type="box" pos="-17.8000 4.4000 0.6000" size="0.6400 0.4600 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_10" type="box" pos="-14.2000 4.6000 0.5000" size="0.5000 0.5200 0.5000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_box_11" type="box" pos="-10.8000 5.0000 0.8000" size="0.5500 0.5000 0.6000" group="0" material="box_mat" friction="0.8 0.02 0.01"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (1,1) repeated_pillars: x in [-8,+8], y in [0,+16]            -->
+    <!--   Central 3-tier stepped pyramid + 4 corner 10cm stepping pads     -->
+    <!-- ================================================================== -->
+    <geom name="pyr_pil_0" type="box" pos="0.0000 8.0000 0.0400" size="3.0000 3.0000 0.0400" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="pyr_pil_1" type="box" pos="0.0000 8.0000 0.0800" size="2.5000 2.5000 0.0800" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="pyr_pil_2" type="box" pos="0.0000 8.0000 0.1200" size="2.0000 2.0000 0.1200" group="0" material="terrace_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_pil_nw" type="box" pos="-4.2000 12.2000 0.0500" size="2.4000 2.2000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_pil_ne" type="box" pos="4.2000 12.2000 0.0500" size="2.4000 2.2000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_pil_sw" type="box" pos="-4.2000 4.2000 0.0500" size="2.4000 2.2000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="step_pil_se" type="box" pos="4.2000 4.2000 0.0500" size="2.4000 2.2000 0.0500" group="0" material="step_mat" friction="0.9 0.02 0.01"/>
+    <geom name="obs_pil_0" type="cylinder" pos="-5.6000 13.4000 0.6000" size="0.4200 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_1" type="cylinder" pos="-2.2000 13.0000 0.6000" size="0.4600 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_2" type="cylinder" pos="1.4000 13.4000 0.6000" size="0.3800 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_3" type="cylinder" pos="5.0000 13.0000 0.6000" size="0.4400 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_4" type="cylinder" pos="-5.2000 9.8000 0.6000" size="0.4000 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_5" type="cylinder" pos="-2.8000 10.2000 0.6000" size="0.3600 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_6" type="cylinder" pos="2.8000 10.0000 0.6000" size="0.4200 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_7" type="cylinder" pos="5.4000 9.6000 0.6000" size="0.4500 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_8" type="cylinder" pos="-5.6000 6.2000 0.6000" size="0.4400 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_9" type="cylinder" pos="-2.6000 5.6000 0.6000" size="0.4000 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_10" type="cylinder" pos="2.6000 5.8000 0.6000" size="0.3800 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_11" type="cylinder" pos="5.4000 6.0000 0.6000" size="0.4200 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_12" type="cylinder" pos="-3.6000 2.6000 0.6000" size="0.4600 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_pil_13" type="cylinder" pos="3.6000 2.6000 0.6000" size="0.4400 0.6000" group="0" material="pillar_mat" friction="0.8 0.02 0.01"/>
+
+    <!-- ================================================================== -->
+    <!-- TILE (2,1) stairs_and_warehouse: x in [+8,+24], y in [0,+16]       -->
+    <!-- ================================================================== -->
+    <geom name="wall_st_div_s" type="box" pos="15.0000 1.8600 1.3500" size="0.1200 1.7400 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_st_div_m" type="box" pos="15.0000 8.4000 1.3500" size="0.1200 2.0000 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_st_div_n" type="box" pos="15.0000 14.3000 1.3500" size="0.1200 1.7000 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_main_stair_l" type="box" pos="16.2000 6.5200 1.3500" size="1.2500 0.1200 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_main_stair_r" type="box" pos="16.2000 3.4800 1.3500" size="1.2500 0.1200 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_north_stair_s" type="box" pos="15.9000 10.2800 1.3500" size="1.5500 0.1200 1.3500" group="0" material="wall_mat"/>
+    <geom name="wall_north_stair_n" type="box" pos="15.9000 12.7200 1.3500" size="1.5500 0.1200 1.3500" group="0" material="wall_mat"/>
+    <geom name="main_stair_0" type="box" pos="15.1500 5.0000 0.0700" size="0.1500 1.4000 0.0700" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_1" type="box" pos="15.4500 5.0000 0.1400" size="0.1500 1.4000 0.1400" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_2" type="box" pos="15.7500 5.0000 0.2100" size="0.1500 1.4000 0.2100" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_3" type="box" pos="16.0500 5.0000 0.2800" size="0.1500 1.4000 0.2800" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_4" type="box" pos="16.3500 5.0000 0.3500" size="0.1500 1.4000 0.3500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_5" type="box" pos="16.6500 5.0000 0.4200" size="0.1500 1.4000 0.4200" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_6" type="box" pos="16.9500 5.0000 0.4900" size="0.1500 1.4000 0.4900" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="main_stair_7" type="box" pos="17.2500 5.0000 0.5600" size="0.1500 1.4000 0.5600" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_0" type="box" pos="14.5500 11.5000 0.0700" size="0.1500 1.1000 0.0700" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_1" type="box" pos="14.8500 11.5000 0.1400" size="0.1500 1.1000 0.1400" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_2" type="box" pos="15.1500 11.5000 0.2100" size="0.1500 1.1000 0.2100" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_3" type="box" pos="15.4500 11.5000 0.2800" size="0.1500 1.1000 0.2800" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_landing" type="box" pos="15.9000 11.5000 0.2800" size="0.3000 1.1000 0.2800" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_4" type="box" pos="16.3500 11.5000 0.3500" size="0.1500 1.1000 0.3500" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_5" type="box" pos="16.6500 11.5000 0.4200" size="0.1500 1.1000 0.4200" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_6" type="box" pos="16.9500 11.5000 0.4900" size="0.1500 1.1000 0.4900" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="north_stair_7" type="box" pos="17.2500 11.5000 0.5600" size="0.1500 1.1000 0.5600" group="0" material="stair_mat" friction="0.9 0.02 0.01"/>
+    <geom name="floor_upstairs" type="box" pos="20.6400 8.0000 1.0400" size="3.2400 7.8800 0.0800" group="0" material="upstairs_floor_mat" friction="0.9 0.02 0.01"/>
+    <geom name="obs_st_1" type="box" pos="11.2000 3.2000 0.5000" size="0.5000 0.5000 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_st_2" type="box" pos="11.6000 8.4000 0.5500" size="0.5500 0.4800 0.5500" group="0" material="crate_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_st_3" type="box" pos="10.8000 12.8000 0.5000" size="0.4800 0.5200 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_up_1" type="box" pos="20.2000 4.0000 1.6200" size="0.4800 0.4800 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_up_2" type="box" pos="20.8000 8.8000 1.6200" size="0.5200 0.5200 0.5000" group="0" material="crate_mat" friction="0.8 0.02 0.01"/>
+    <geom name="obs_up_3" type="box" pos="19.8000 13.0000 1.6200" size="0.4600 0.4600 0.5000" group="0" material="cardbox_mat" friction="0.8 0.02 0.01"/>
+  </worldbody>
+</mujoco>

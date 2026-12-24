@@ -31,7 +31,7 @@ HlcPolicyNode::HlcPolicyNode() : Node("hlc_policy_node") {
   base_frame_ = this->declare_parameter<std::string>("base_frame", "base");
   nominal_base_z_ =
       static_cast<float>(this->declare_parameter<double>("nominal_base_z", 0.53));
-  min_wall_z_ = static_cast<float>(this->declare_parameter<double>("min_wall_z", 0.35));
+  min_wall_z_ = static_cast<float>(this->declare_parameter<double>("min_wall_z", 0.26));
   max_wall_z_ = static_cast<float>(this->declare_parameter<double>("max_wall_z", 1.50));
   publish_cmd_vel_ = this->declare_parameter<bool>("publish_cmd_vel", true);
   safety_cfg_.enabled = this->declare_parameter<bool>("enable_safety_filter", true);

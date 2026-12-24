@@ -268,7 +268,13 @@ class SemanticTopologicalMap:
         return best_id
 
     def nearest_spot_name(self, x: float, y: float, z: float) -> Tuple[str, float]:
-        best_spot = ""
+        info = self.nearest_spot_info(x, y, z)
+        if info is None:
+            return "", float("inf")
+        return str(info["spot"]), float(info["dist_3d"])
+
+    def nearest_spot_info(self, x: float, y: float, z: float) -> Optional[Dict[str, Any]]:
+        best: Optional[Dict[str, Any]] = None
         best_d = float("inf")
         for n in self.nodes:
             sp = str(n.get("spot", ""))
@@ -280,8 +286,16 @@ class SemanticTopologicalMap:
             d = math.sqrt(dx * dx + dy * dy + (3.0 * dz) * (3.0 * dz))
             if d < best_d:
                 best_d = d
-                best_spot = sp
-        return best_spot, best_d
+                best = {
+                    "spot": sp,
+                    "node_id": int(n["id"]),
+                    "floor": str(n["floor"]),
+                    "x": float(n["x"]),
+                    "y": float(n["y"]),
+                    "z": float(n["z"]),
+                    "dist_3d": d,
+                }
+        return best
 
     def is_stair_edge(self, u: int, v: int) -> bool:
         for nb, _, is_st in self._adj.get(u, []):
@@ -525,7 +539,7 @@ class TopologicalFollower:
         d_goal = math.hypot(float(goal_wp["x"]) - x, float(goal_wp["y"]) - y)
         dz_goal = abs(float(goal_wp["z"]) - z)
         goal_tol = 0.95 if bool(goal_wp.get("is_stair", False)) else 1.35
-        if d_goal <= goal_tol and dz_goal <= 0.45:
+        if d_goal <= goal_tol and dz_goal <= 0.25:
             self.path_idx = len(self.path_ids) - 1
             if self.scan_on_arrive:
                 self.scanning = True
@@ -546,7 +560,7 @@ class TopologicalFollower:
             cand = self.map.nodes[self.path_ids[i]]
             if math.hypot(float(cand["x"]) - x, float(cand["y"]) - y) <= 1.10 and abs(
                 float(cand["z"]) - z
-            ) <= 0.45:
+            ) <= 0.25:
                 self.path_idx = min(i + 1, len(self.path_ids) - 1)
                 break
 
@@ -644,13 +658,16 @@ class TopologicalFollower:
         by = -sy * wx + cy * wy
         err = math.atan2(by, bx)
 
-        # Wide heading hysteresis: enter TURN above ~66 deg, exit back to MOVE_DIR below ~30 deg
+        # Wide hysteresis on flat floors (66 deg / 30 deg); tighter on stairs (40 deg / 12 deg)
+        # so the robot squares up to the center of the staircase before climbing.
+        enter_rad = 0.70 if on_stair_seg else 1.15
+        exit_rad = 0.22 if on_stair_seg else 0.52
         abs_err = abs(err)
         if self.aligning:
-            if abs_err < 0.52:
+            if abs_err < exit_rad:
                 self.aligning = False
         else:
-            if abs_err > 1.15:
+            if abs_err > enter_rad:
                 self.aligning = True
 
         if self.aligning:

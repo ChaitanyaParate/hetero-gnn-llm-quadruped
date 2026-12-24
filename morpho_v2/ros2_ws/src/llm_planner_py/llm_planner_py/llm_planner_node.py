@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import urllib.error
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import rclpy
 from nav_msgs.msg import Odometry
@@ -23,10 +23,12 @@ from .planner_core import (
     SYSTEM_PROMPT,
     ObjectMemory,
     OllamaClient,
+    VisualApproachTracker,
     build_user_prompt,
     classify_floor,
     object_matches_command,
     resolve_search_intent,
+    should_route_via_map_to_target,
     to_hlc_intent_json,
     try_fast_command,
     validate_llm_intent,
@@ -63,6 +65,9 @@ class LlmPlannerNode(Node):
                 f"No map found at '{map_path}'; running in reactive map-free mode."
             )
         self._follower = TopologicalFollower(self._map)
+        self._approach = VisualApproachTracker()
+        self._approach_cooldown_until: float = 0.0
+        self._approach_blocked_pos: Optional[Tuple[float, float, float]] = None
 
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
@@ -90,7 +95,7 @@ class LlmPlannerNode(Node):
         self.create_subscription(String, "/scene_objects", self._on_scene_objects, 10)
         self.create_subscription(Odometry, "/odom", self._on_odom, qos_profile_sensor_data)
 
-        self.create_timer(0.2, self._nav_timer_cb)      # 5 Hz topological path follower
+        self.create_timer(0.1, self._nav_timer_cb)      # 10 Hz visual approach & topological follower
         self.create_timer(1.0, self._publish_map_cb)    # 1 Hz RViz2 map visualization
 
         self._worker = threading.Thread(target=self._planning_loop, daemon=True)
@@ -135,45 +140,120 @@ class LlmPlannerNode(Node):
     def _nav_timer_cb(self) -> None:
         wake_needed = False
         finished_place = ""
+        found_msg = ""
+        lost_label = ""
         scanned_area = ""
         scanned_progress = (0, 0)
         stuck_area = ""
         with self._lock:
-            if not self._nav_active or not self._active_mission:
+            if not self._active_mission:
                 return
-            hlc_cmd, state = self._follower.step(self._x, self._y, self._base_z, self._yaw)
-            if state in {"MOVING", "SCANNING", "UNBLOCKING"}:
-                self._publish_hlc_intent(hlc_cmd)
+            if self._approach.active:
+                hlc_cmd, st = self._approach.step(
+                    self._x, self._y, self._base_z, self._yaw, time.monotonic()
+                )
+                if st == "APPROACHING":
+                    self._publish_hlc_intent(hlc_cmd)
+                    return
+                if st == "ARRIVED":
+                    lbl = self._approach.label
+                    dist = (
+                        math.hypot(
+                            self._approach.pos_odom[0] - self._x,
+                            self._approach.pos_odom[1] - self._y,
+                        )
+                        if self._approach.pos_odom is not None
+                        else 0.0
+                    )
+                    self._active_mission = False
+                    self._nav_active = False
+                    self._follower.reset()
+                    self._approach.reset()
+                    self._approach_cooldown_until = 0.0
+                    self._approach_blocked_pos = None
+                    self._current_intent = dict(DEFAULT_STOP_INTENT)
+                    self._publish_hlc_intent(DEFAULT_STOP_INTENT)
+                    found_msg = f"Found {lbl} at {dist:.2f}m!"
+                else:
+                    now = time.monotonic()
+                    lost_label = self._approach.label
+                    lost_pos = self._approach.pos_odom
+                    self._approach.reset()
+                    self._approach_cooldown_until = now + 10.0
+                    self._approach_blocked_pos = (self._x, self._y, self._base_z)
+                    rerouted_spot = ""
+                    if lost_pos is not None and self._map.nodes:
+                        near_info = self._map.nearest_spot_info(*lost_pos)
+                        if near_info is not None and self._follower.set_target(
+                            near_info["spot"], self._x, self._y, self._base_z, scan_on_arrive=True
+                        ):
+                            self._nav_active = True
+                            rerouted_spot = str(near_info["spot"])
+                    if rerouted_spot:
+                        lost_label = f"{lost_label} -> {rerouted_spot}"
+                    else:
+                        self._publish_hlc_intent(DEFAULT_STOP_INTENT)
+                        wake_needed = True
+            elif not self._nav_active:
                 return
-            if state == "ARRIVED":
-                tgt = self._follower.target_spot
-                was_scan = self._follower.scan_on_arrive
-                self._nav_active = False
-                self._follower.reset()
-                self._publish_hlc_intent(DEFAULT_STOP_INTENT)
-                if was_scan:
+            else:
+                hlc_cmd, state = self._follower.step(self._x, self._y, self._base_z, self._yaw)
+                if state in {"MOVING", "SCANNING", "UNBLOCKING"}:
+                    self._publish_hlc_intent(hlc_cmd)
+                    return
+                if state == "ARRIVED":
+                    tgt = self._follower.target_spot
+                    was_scan = self._follower.scan_on_arrive
+                    self._nav_active = False
+                    self._follower.reset()
+                    self._publish_hlc_intent(DEFAULT_STOP_INTENT)
+                    if was_scan:
+                        self._searched_areas.add(tgt)
+                        scanned_area = tgt
+                        scanned_progress = (len(self._searched_areas), len(self._map.list_spots()))
+                        wake_needed = True
+                    else:
+                        self._active_mission = False
+                        self._current_intent = dict(DEFAULT_STOP_INTENT)
+                        finished_place = tgt
+                elif state == "STUCK":
+                    tgt = self._follower.target_spot
                     self._searched_areas.add(tgt)
-                    scanned_area = tgt
-                    scanned_progress = (len(self._searched_areas), len(self._map.list_spots()))
+                    self._nav_active = False
+                    self._follower.reset()
+                    self._publish_hlc_intent(DEFAULT_STOP_INTENT)
+                    stuck_area = tgt
                     wake_needed = True
                 else:
-                    self._active_mission = False
-                    self._current_intent = dict(DEFAULT_STOP_INTENT)
-                    finished_place = tgt
-            elif state == "STUCK":
-                tgt = self._follower.target_spot
-                self._searched_areas.add(tgt)
-                self._nav_active = False
-                self._follower.reset()
-                self._publish_hlc_intent(DEFAULT_STOP_INTENT)
-                stuck_area = tgt
-                wake_needed = True
-            else:
-                self._nav_active = False
-                self._follower.reset()
-                wake_needed = True
+                    self._nav_active = False
+                    self._follower.reset()
+                    wake_needed = True
 
-        if finished_place:
+        if found_msg:
+            done_intent = dict(DEFAULT_STOP_INTENT)
+            done_intent["reason"] = found_msg
+            self._publish_status(done_intent)
+            self.get_logger().info(f"[VISION] {found_msg} -> STOP (done=true)")
+        elif lost_label:
+            if " -> " in lost_label:
+                obj_lbl, spot_lbl = lost_label.split(" -> ", 1)
+                self._publish_status(
+                    {
+                        "mode": "GOTO_SPOT",
+                        "target": spot_lbl,
+                        "scan": True,
+                        "done": False,
+                        "reason": f"Blocked approaching '{obj_lbl}' -> routing via map to '{spot_lbl}'",
+                    }
+                )
+                self.get_logger().warn(
+                    f"[VISION] Blocked approaching '{obj_lbl}' -> routing via map to '{spot_lbl}'"
+                )
+            else:
+                self.get_logger().warn(
+                    f"[VISION] Lost / blocked approaching '{lost_label}' -> resuming map route"
+                )
+        elif finished_place:
             done_intent = dict(DEFAULT_STOP_INTENT)
             done_intent["reason"] = f"Arrived at {finished_place}"
             self._publish_status(done_intent)
@@ -209,6 +289,9 @@ class LlmPlannerNode(Node):
                 self._active_mission = False
                 self._nav_active = False
                 self._follower.reset()
+                self._approach.reset()
+                self._approach_cooldown_until = 0.0
+                self._approach_blocked_pos = None
                 self._user_command = cmd
                 self._current_intent = dict(fast)
             self._publish_hlc_intent(fast)
@@ -223,6 +306,9 @@ class LlmPlannerNode(Node):
             self._active_mission = True
             self._nav_active = False
             self._follower.reset()
+            self._approach.reset()
+            self._approach_cooldown_until = 0.0
+            self._approach_blocked_pos = None
             self._searched_areas.clear()
         self.get_logger().info(f"[LLM] New mission: '{cmd}'")
         self._wake_event.set()
@@ -243,16 +329,103 @@ class LlmPlannerNode(Node):
             if not isinstance(objs, list):
                 return
             now = time.monotonic()
+            spotted_msg = ""
             with self._lock:
-                fresh = self._obj_memory.update(objs, now)
-                should_wake = (
-                    bool(fresh)
-                    and self._active_mission
-                    and any(object_matches_command(lbl, self._user_command) for lbl in fresh)
+                self._obj_memory.update(objs, now)
+                if self._active_mission and self._user_command:
+                    best_match = None
+                    best_dist = float("inf")
+                    for obj in objs:
+                        lbl = str(obj.get("label", "")).strip()
+                        if not lbl or not object_matches_command(lbl, self._user_command):
+                            continue
+                        pos = obj.get("pos_odom")
+                        if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
+                            continue
+                        dist_m = float(obj.get("dist_m", 99.0))
+                        if dist_m < best_dist:
+                            best_dist = dist_m
+                            best_match = (lbl, dist_m, float(obj.get("bearing_deg", 0.0)), (float(pos[0]), float(pos[1]), float(pos[2])))
+                    if best_match is not None:
+                        lbl, dist_m, bearing_deg, pos_tup = best_match
+                        status_payload: Optional[Dict[str, Any]] = None
+                        allow_approach = True
+                        if not self._approach.active:
+                            near_info = (
+                                self._map.nearest_spot_info(*pos_tup) if self._map.nodes else None
+                            )
+                            elevated_route = should_route_via_map_to_target(
+                                pos_tup,
+                                (self._x, self._y, self._base_z),
+                                near_info["z"] if near_info is not None else None,
+                                dist_m,
+                            )
+                            if elevated_route and near_info is not None:
+                                allow_approach = False
+                                tgt_spot = str(near_info["spot"])
+                                if not (
+                                    self._nav_active and self._follower.target_spot == tgt_spot
+                                ):
+                                    if self._follower.set_target(
+                                        tgt_spot,
+                                        self._x,
+                                        self._y,
+                                        self._base_z,
+                                        scan_on_arrive=True,
+                                    ):
+                                        self._nav_active = True
+                                        spotted_msg = (
+                                            f"Spotted elevated '{lbl}' at {dist_m:.2f}m -> "
+                                            f"routing via map to '{tgt_spot}'"
+                                        )
+                                        status_payload = {
+                                            "mode": "GOTO_SPOT",
+                                            "target": tgt_spot,
+                                            "scan": True,
+                                            "done": False,
+                                            "reason": spotted_msg,
+                                        }
+                            elif (
+                                now < self._approach_cooldown_until
+                                and dist_m > 1.10
+                                and self._approach_blocked_pos is not None
+                            ):
+                                bx, by, bz = self._approach_blocked_pos
+                                if (
+                                    math.hypot(self._x - bx, self._y - by) < 1.8
+                                    and abs(self._base_z - bz) < 0.25
+                                ):
+                                    allow_approach = False
+                        if allow_approach and (
+                            self._approach.active or (not self._nav_active) or dist_m <= 4.0
+                        ):
+                            newly = self._approach.start_or_update(
+                                lbl, dist_m, bearing_deg, pos_tup, now
+                            )
+                            if newly:
+                                self._nav_active = False
+                                self._follower.reset()
+                                spotted_msg = f"Spotted '{lbl}' at {dist_m:.2f}m -> approaching!"
+                                status_payload = {
+                                    "mode": "MOVE_DIR",
+                                    "target": "",
+                                    "scan": False,
+                                    "done": False,
+                                    "reason": spotted_msg,
+                                }
+            if spotted_msg:
+                self._publish_status(
+                    status_payload
+                    if status_payload is not None
+                    else {
+                        "mode": "MOVE_DIR",
+                        "target": "",
+                        "scan": False,
+                        "done": False,
+                        "reason": spotted_msg,
+                    }
                 )
-            if should_wake:
-                # Immediately re-query LLM ONLY when camera + YOLO spots a target-matching object!
-                self._wake_event.set()
+                self.get_logger().info(f"[VISION] {spotted_msg}")
         except json.JSONDecodeError:
             return
 
@@ -287,6 +460,10 @@ class LlmPlannerNode(Node):
                 now = time.monotonic()
                 objs = self._obj_memory.get_recent(now)
                 target_visible = any(object_matches_command(o["label"], cmd) for o in objs)
+
+                # Never let slow LLM queries interrupt an active closed-loop visual approach
+                if self._approach.active:
+                    continue
 
                 # Commit calmly to active GOTO_SPOT route/scan — do NOT re-query LLM every 1 s
                 # unless a target-matching object appears on the live camera (cooldown-gated).

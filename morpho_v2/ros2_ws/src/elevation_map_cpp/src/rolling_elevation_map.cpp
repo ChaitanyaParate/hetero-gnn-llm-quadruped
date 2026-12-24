@@ -126,10 +126,10 @@ void RollingElevationMap::update_points(const std::vector<Eigen::Vector3f>& worl
       vertical_wall_[c_idx] = 0;
       if (count > 0) {
         std::sort(blk_vals.begin(), blk_vals.begin() + static_cast<std::ptrdiff_t>(count));
-        if (count >= 2 && (blk_vals[count - 1] - blk_vals[0]) > 0.42f) {
-          // Preserve vertical wall/obstacle faces (>42 cm jump inside one 15 cm cell)
-          // instead of median-erasing them down to floor height, while keeping <=36 cm
-          // inverted-pit rims climbable.
+        if (count >= 2 && (blk_vals[count - 1] - blk_vals[0]) > 0.28f) {
+          // Preserve vertical wall/obstacle faces (>28 cm jump inside one 15 cm cell)
+          // instead of median-erasing them down to floor height, while keeping 14 cm
+          // climbable stair risers (2x margin) unblocked.
           z_map_[c_idx] = blk_vals[count - 1];
           vertical_wall_[c_idx] = 1;
         } else {
@@ -200,7 +200,7 @@ void RollingElevationMap::classify_traversability() {
           continue;
         }
         const float zn = z_map_[static_cast<size_t>(nx * g_sz + ny)];
-        if (std::isfinite(zn) && (zv - zn) > 0.45f) {
+        if (std::isfinite(zn) && (zv - zn) > 0.30f) {
           blocked_cell[idx] = 1;
           break;
         }

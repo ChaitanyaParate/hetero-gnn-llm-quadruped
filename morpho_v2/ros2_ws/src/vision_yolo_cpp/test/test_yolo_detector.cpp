@@ -159,3 +159,31 @@ TEST(YoloDetectorTest, SquaresAndPerspectiveCubesNotClassifiedAsSphere) {
   EXPECT_EQ(blue_boxes, 1);
   EXPECT_EQ(green_spheres, 1);
 }
+
+TEST(YoloDetectorTest, BorderClippedSphereDetectedWhileBorderBoxStaysBox) {
+  cv::Mat img(480, 640, CV_8UC3, cv::Scalar(115, 112, 108));
+
+  // Green sphere clipped at top edge (y=0) -> still green_sphere (plant)
+  cv::circle(img, cv::Point(320, 35), 65, cv::Scalar(46, 148, 61), cv::FILLED);
+  // Red rectangle touching left border (x=0) -> still red_box / red_wide_box (NOT sphere)
+  cv::rectangle(img, cv::Point(0, 220), cv::Point(110, 320), cv::Scalar(185, 55, 50), cv::FILLED);
+
+  ColorShapeSegmenter seg;
+  const auto objs = seg.segment_rgb(img);
+
+  ASSERT_EQ(objs.size(), 2u);
+  bool found_sphere = false;
+  bool found_box = false;
+  for (const auto& o : objs) {
+    if (o.color == "green") {
+      EXPECT_EQ(o.shape, "sphere");
+      EXPECT_EQ(o.label, "green_sphere (plant)");
+      found_sphere = true;
+    } else if (o.color == "red") {
+      EXPECT_NE(o.shape, "sphere");
+      found_box = true;
+    }
+  }
+  EXPECT_TRUE(found_sphere);
+  EXPECT_TRUE(found_box);
+}

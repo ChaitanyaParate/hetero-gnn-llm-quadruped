@@ -136,17 +136,28 @@ TEST(HlcPolicyTest, OnnxInferenceModesAndLatency) {
   }
   EXPECT_GT(out_turn.cmd_vel[2], 0.35f);
 
-  // 4. Close front wall (0.45 m) flips affordances[0] (clear_F) low
+  // 4. Close front wall (0.45 m) with realistic wall height (Ch0), obstacle face (Ch2),
+  //    behind-wall shadow (0.5), and cosine-projected polar rays flips clear_F low
   std::vector<float> ego_wall(kEgoTotalSize, 0.0f);
   const size_t obs_off = static_cast<size_t>(2 * kEgoPlaneSize);
-  for (int ix = 19; ix < 22; ++ix) {
-    for (int iy = 10; iy <= 22; ++iy) {
-      ego_wall[obs_off + static_cast<size_t>(ix * kEgoSize + iy)] = 1.0f;
+  for (int ix = 19; ix < kEgoSize; ++ix) {
+    for (int iy = 6; iy <= 26; ++iy) {
+      const size_t cell = static_cast<size_t>(ix * kEgoSize + iy);
+      if (ix < 22) {
+        ego_wall[cell] = 1.0f;            // Wall height in Ch0
+        ego_wall[obs_off + cell] = 1.0f;  // Obstacle face in Ch2
+      } else {
+        ego_wall[obs_off + cell] = 0.5f;  // LiDAR shadow behind wall
+      }
     }
   }
   std::array<float, kNumPolarRays> rays_wall = rays_clear;
-  for (int idx : {33, 34, 35, 0, 1, 2, 3}) {
-    rays_wall[static_cast<size_t>(idx)] = 0.45f / kPolarMaxRange;
+  for (int i = 0; i < kNumPolarRays; ++i) {
+    const float ang = static_cast<float>(i) * (2.0f * 3.14159265f / static_cast<float>(kNumPolarRays));
+    const float cx = std::cos(ang);
+    if (cx > 0.25f) {
+      rays_wall[static_cast<size_t>(i)] = std::min(1.0f, (0.45f / cx) / kPolarMaxRange);
+    }
   }
   runner.reset_hidden();
   HlcOutput out_wall;
