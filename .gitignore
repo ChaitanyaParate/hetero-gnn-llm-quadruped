@@ -67,6 +67,8 @@ training_with_different_seed_notebooks
 *.tar
 
 video_out/
+morpho_v2/demo_captures/
+docs/demo_llm_search_2p5x.mp4
 
 record_video.py
 # macOS installer — untested, no Apple hardware available

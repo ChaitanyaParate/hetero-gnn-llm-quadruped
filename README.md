@@ -8,6 +8,7 @@ Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physi
 
 ## Table of Contents
 
+- [Demo Video](#demo-video)
 - [Highlights & Verified Benchmarks](#highlights--verified-benchmarks)
 - [System Architecture](#system-architecture)
   - [End-to-End Pipeline (GPU Training → ROS 2 Jazzy Stack → Neural HLC & LLM Planner)](#end-to-end-pipeline-gpu-training--ros-2-jazzy-stack--neural-hlc--llm-planner)
@@ -30,6 +31,16 @@ Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physi
   - [Hold-to-Drive Viewer Controls](#hold-to-drive-viewer-controls)
 - [Git Tracking Policy](#git-tracking-policy)
 - [License](#license)
+
+---
+
+## Demo Video
+
+End-to-end **2.5×** autonomous 2-story mission (`"find green sphere"`) combining the zero-object-label semantic topological map, local Ollama `qwen2.5:3b`, `50 Hz` HSV color/shape + async YOLOv8n vision, 3D LiDAR-camera fusion, Pure-RL FiLM Neural HLC, and the Metric HeteroGNN locomotion policy — zero pre-labeled objects, zero hand-coded guidance overrides:
+
+https://github.com/user-attachments/assets/fbc633c3-8085-40f2-9af0-a7155281aeac
+
+*Compressed git-tracked copy: [docs/demo_llm_search_10mb.mp4](./docs/demo_llm_search_10mb.mp4) (`1280×720 @ 24 fps`, `< 10 MB`).*
 
 ---
 
@@ -266,6 +277,7 @@ Relational_Bias_for_Morphological_Generalization/
 ├── IMPLEMENTATION_PLAN.md                  # 20-day technical architecture & milestone plan
 ├── README.md
 ├── docs/
+│   ├── demo_llm_search_10mb.mp4            # Git-friendly 10 MB 2.5x autonomous demo video (1280x720)
 │   ├── system_architecture.svg             # End-to-end vector pipeline diagram
 │   └── heterognn_architecture.svg          # Asymmetric Metric HeteroGNN diagram
 └── morpho_v2/
@@ -312,6 +324,8 @@ Relational_Bias_for_Morphological_Generalization/
     │   ├── viz_lidar_arena.py              # Interactive LiDAR ray & 9x7 heightscan visualizer
     │   ├── export_onnx.py                  # Pure onnx.helper Opset 17 exporter (LLC HeteroGNN)
     │   ├── export_hlc_onnx.py              # Pure onnx.helper Opset 17 exporter (HLC FiLM + GRU-128)
+    │   ├── record_demo_session.py          # Live ROS 2 mission recorder (/odom, cam, ego_grid, LLM)
+    │   ├── render_demo_video.py            # Offline 1080p multi-panel MuJoCo + PIL + ffmpeg compositor
     │   └── demo_stairs_avoidance.py        # Standalone Python ONNX + LiDAR + Dijkstra demo
     └── ros2_ws/src/                        # ROS 2 Jazzy workspace (7 C++17 + 1 Python package)
         ├── morpho_graph_cpp/               # MJCF kinematic graph library + ActorInputBuffers
@@ -467,7 +481,7 @@ Click inside the **MuJoCo 3D Viewer** window and hold keys (multi-key chords lik
 
 ## Git Tracking Policy
 
-Source files, MJCF arenas, recorded semantic map (`morpho_v2/maps/apartment_map.json`), exported policy artifacts (`morpho_v2/exported/policy.onnx`, `policy_meta.json`, `high_level_hlc.onnx`, `high_level_hlc_meta.json`), and documentation are tracked in Git. Training checkpoints (`*.pkl`, `morpho_v2/checkpoints/`), TensorBoard logs (`runs/`), `.venv/`, and ROS 2 `build/` / `install/` / `log/` outputs are gitignored.
+Source files, MJCF arenas, recorded semantic map (`morpho_v2/maps/apartment_map.json`), compressed demo video (`docs/demo_llm_search_10mb.mp4`), exported policy artifacts (`morpho_v2/exported/policy.onnx`, `policy_meta.json`, `high_level_hlc.onnx`, `high_level_hlc_meta.json`), and documentation are tracked in Git. Full-resolution renders (`docs/demo_llm_search_2p5x.mp4`), raw demo captures (`morpho_v2/demo_captures/`), training checkpoints (`*.pkl`, `morpho_v2/checkpoints/`), TensorBoard logs (`runs/`), `.venv/`, and ROS 2 `build/` / `install/` / `log/` outputs are gitignored.
 
 ---
 
