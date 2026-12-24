@@ -170,8 +170,6 @@ All 7 C++17 packages compile cleanly with `-Wall -Wextra -Wpedantic`, and the en
 
 ### 6. Goal-Free FiLM Neural HLC & Ollama LLM + Semantic Topological Map
 
-Full architecture is documented in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md):
-
 - **Goal-Free FiLM Neural HLC (`hlc_env.py` → `hlc_mjx_env.py` → `export_hlc_onnx.py` → `hlc_policy_cpp`):**
   - **Dual-Stream Architecture:** Spatial CNN (`3×33×33` ego grid) + circular wrap-padded 1D-Conv (`36`-ray polar LiDAR) + `6-D` proprio + **FiLM (`9-D` intent)** + explicit `GRU(128)` + auxiliary `8-D` affordance head.
   - **Direct Stage 2 Closed-Loop MJX Training (`train_hlc_stage2.py`):** Runs clean from-scratch or resume closed-loop training directly on top of the frozen `stair_recovery_gnn` HeteroGNN (`5 × 50 Hz` LLC substeps per `10 Hz` HLC tick) inside the 6-tile stepped arena (`scene_hlc_nav_arena.xml`) with **`60 s` (`600`-step) episodes**, purely uniform 6-tile random spawning with full **`360°` yaw** (`--long-stair-spawn-prob 0.0 --stair-spawn-prob 0.0`), `num_envs=512` (`100%` RTX 5060 GPU saturation within 8 GB VRAM), and RSL-RL-style multi-line per-reward terminal logging (`34` metrics).
@@ -245,8 +243,6 @@ Full architecture is documented in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLA
 
 ## Project Roadmap & Status
 
-Full 20-day roadmap is tracked in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md).
-
 | Phase | Scope | Status |
 | :--- | :--- | :--- |
 | **Phase 1 (Days 1–4)** | RTX 5060 MJX setup, Asymmetric Option-B Flat Env, Metric HeteroGNN, DR, Push Recovery, EMA Filter | Complete |
@@ -274,7 +270,6 @@ Full 20-day roadmap is tracked in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN
 
 ```text
 Relational_Bias_for_Morphological_Generalization/
-├── IMPLEMENTATION_PLAN.md                  # 20-day technical architecture & milestone plan
 ├── README.md
 ├── docs/
 │   ├── demo_llm_search_10mb.mp4            # Git-friendly 10 MB 2.5x autonomous demo video (1280x720)
