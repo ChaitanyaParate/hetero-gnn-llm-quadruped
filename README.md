@@ -484,6 +484,3 @@ Source files, MJCF arenas, recorded semantic map (`morpho_v2/maps/apartment_map.
 
 See [LICENSE](./LICENSE).
 
----
-
-*Research project by Chaitanya Parate — MIT World Peace University, Pune.*
