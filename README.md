@@ -29,7 +29,6 @@ Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physi
   - [Python Training & ONNX Export](#python-training--onnx-export)
   - [ROS 2 Jazzy C++17 Build, Test & Live Launch](#ros-2-jazzy-c17-build-test--live-launch)
   - [Hold-to-Drive Viewer Controls](#hold-to-drive-viewer-controls)
-- [Git Tracking Policy](#git-tracking-policy)
 - [License](#license)
 
 ---
@@ -471,12 +470,6 @@ Click inside the **MuJoCo 3D Viewer** window and hold keys (multi-key chords lik
 | **`Space`** | Immediate stop (`0, 0, 0`) |
 | **`P`** | **Live Stair-Trip Test** (`0.15 s` leg snag + pitch/roll nose-dive kick, cycles `LF→RF→LH→RH`) |
 | **`T`** / **`R`** | Toggle viewer teleop ON/OFF / Reset tracking camera |
-
----
-
-## Git Tracking Policy
-
-Source files, MJCF arenas, recorded semantic map (`morpho_v2/maps/apartment_map.json`), compressed demo video (`docs/demo_llm_search_10mb.mp4`), exported policy artifacts (`morpho_v2/exported/policy.onnx`, `policy_meta.json`, `high_level_hlc.onnx`, `high_level_hlc_meta.json`), and documentation are tracked in Git. Full-resolution renders (`docs/demo_llm_search_2p5x.mp4`), raw demo captures (`morpho_v2/demo_captures/`), training checkpoints (`*.pkl`, `morpho_v2/checkpoints/`), TensorBoard logs (`runs/`), `.venv/`, and ROS 2 `build/` / `install/` / `log/` outputs are gitignored.
 
 ---
 
