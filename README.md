@@ -4,6 +4,8 @@
 
 Trained end-to-end on a single **RTX 5060 (8 GB VRAM)** at up to **`2.16M` physics steps/sec** in **MuJoCo MJX + JAX/Flax**, exported as pure **`onnx.helper` Opset 17** graphs (`policy.onnx` `291.9 KB` @ **`0.101 ms/step`** + `high_level_hlc.onnx` `1.15 MB` @ **`0.063 ms/step`** on CPU), and deployed inside a live ROS 2 Jazzy simulation, autonomous exploration, LLM search, & perception stack with interactive hold-to-drive teleop and a live mid-stair trip-perturbation hotkey.
 
+> **JCWR Manuscript Code:** Looking for the PyBullet / PyTorch Geometric / Gazebo implementation and Docker environment from *"Constrained Zero-Shot Morphological Transfer for Legged Locomotion via Heterogeneous Graph Neural Networks"*? See the [`v1-paper` branch](https://github.com/ChaitanyaParate/hetero-gnn-llm-quadruped/tree/v1-paper) or the permanent [Zenodo archive](https://doi.org/10.5281/zenodo.20187567).
+
 ---
 
 ## Table of Contents
